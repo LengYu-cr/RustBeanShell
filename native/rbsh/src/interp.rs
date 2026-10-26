@@ -2641,6 +2641,18 @@ impl Session {
                             java::is_class(env, &full)
                         } {
                             let vals = self.eval_args(env, args)?;
+                            // `Class.forName` 只能看到 JVM 中的类；脚本类由解释器自行解析。
+                            if name == "forName" && vals.len() == 1 {
+                                if let Some(Value::Str(cn)) = vals.first() {
+                                    let owner = path == "Class"
+                                        || self.resolve_class_name(env, &path) == "java.lang.Class";
+                                    if owner {
+                                        if let Some(key) = self.script_class_name(cn) {
+                                            return Ok(Value::ClassRef(key));
+                                        }
+                                    }
+                                }
+                            }
                             if let Some(v) = self.call_static_script(env, &path, name, &vals)? {
                                 return Ok(v);
                             }
@@ -2935,7 +2947,85 @@ impl Session {
                             Some(Value::ClassRef(o)) => *o == c,
                             _ => false,
                         })),
+                        "invoke" => {
+                            let target = vals.first().cloned().unwrap_or(Value::Null);
+                            let rest = if vals.len() > 1 {
+                                vals[1..].to_vec()
+                            } else {
+                                Vec::new()
+                            };
+                            match &target {
+                                // 静态方法：`m.invoke(null, ...)`
+                                Value::Null => {
+                                    if let Some((o, m)) = self.find_static_method(&owner, &mname) {
+                                        return self.exec_static_method(env, &o, &m, &rest);
+                                    }
+                                    Err(format!(
+                                        "java.lang.NoSuchMethodException: {owner}.{mname}()"
+                                    ))
+                                }
+                                Value::ScriptObj(rc) => {
+                                    let class = rc.borrow().class.clone();
+                                    if let Some((o, m)) = self.find_method_owner(&class, &mname) {
+                                        return self.exec_method(env, &o, &target, &m, &rest);
+                                    }
+                                    Err(format!("{class} 没有方法 {mname}"))
+                                }
+                                Value::Obj(_) => java::invoke(env, &target, &mname, &rest),
+                                _ => Err(format!(
+                                    "java.lang.IllegalArgumentException: {owner}.{mname}() 的调用目标无效"
+                                )),
+                            }
+                        }
                         _ => Err(format!("Method 没有方法 {name}")),
+                    };
+                }
+                // getDeclaredField / getField 返回的字段占位符：@field:声明类:字段名
+                if let Some(rest) = c.strip_prefix("@field:") {
+                    let mut parts = rest.splitn(2, ':');
+                    let owner = parts.next().unwrap_or("").to_string();
+                    let fname = parts.next().unwrap_or("").to_string();
+                    return match name {
+                        "getName" => Ok(Value::Str(fname)),
+                        "getDeclaringClass" => Ok(Value::ClassRef(owner)),
+                        "toString" => Ok(Value::Str(format!("{owner}.{fname}"))),
+                        "isAnnotationPresent" => Ok(Value::Bool(false)),
+                        "hashCode" => Ok(Value::Int(
+                            (owner.len() as i64) * 31 + fname.len() as i64,
+                        )),
+                        "equals" => Ok(Value::Bool(match vals.first() {
+                            Some(Value::ClassRef(o)) => *o == c,
+                            _ => false,
+                        })),
+                        "get" => match vals.first() {
+                            Some(Value::ScriptObj(rc)) => {
+                                let rc = rc.clone();
+                                let found = rc.borrow().fields.get(&fname).cloned();
+                                match found {
+                                    Some(v) => Ok(v),
+                                    None => self
+                                        .get_static(&owner, &fname)
+                                        .ok_or_else(|| format!("{owner} 没有字段 {fname}")),
+                                }
+                            }
+                            _ => self
+                                .get_static(&owner, &fname)
+                                .ok_or_else(|| format!("{owner} 没有静态字段 {fname}")),
+                        },
+                        "set" => match (vals.first(), vals.get(1)) {
+                            (Some(Value::ScriptObj(rc)), Some(v)) => {
+                                rc.borrow_mut().fields.insert(fname, v.clone());
+                                Ok(Value::Null)
+                            }
+                            (_, Some(v)) => {
+                                if !self.set_static(&owner, &fname, v.clone()) {
+                                    self.put_static(&owner, &fname, v.clone());
+                                }
+                                Ok(Value::Null)
+                            }
+                            _ => Err("Field.set 需要两个参数".to_string()),
+                        },
+                        _ => Err(format!("Field 没有方法 {name}")),
                     };
                 }
                 match name {
@@ -2965,6 +3055,7 @@ impl Session {
                         };
                         let known = if self.classes.contains_key(&c) {
                             self.find_method_owner(&c, &mname).is_some()
+                                || self.find_static_method(&c, &mname).is_some()
                         } else {
                             let full = self.resolve_class_name(env, &c);
                             java::has_method(env, &full, &mname)
@@ -2987,6 +3078,33 @@ impl Session {
                             None => Vec::new(),
                         };
                         return Ok(Value::Array(Rc::new(RefCell::new(list))));
+                    }
+                    "getDeclaredFields" | "getFields" => {
+                        let list = match self.classes.get(&c) {
+                            Some(info) => info
+                                .def
+                                .fields
+                                .iter()
+                                .map(|f| Value::ClassRef(format!("@field:{c}:{}", f.name)))
+                                .collect(),
+                            None => Vec::new(),
+                        };
+                        return Ok(Value::Array(Rc::new(RefCell::new(list))));
+                    }
+                    "getDeclaredField" | "getField" => {
+                        let fname = match vals.first() {
+                            Some(Value::Str(s)) => s.clone(),
+                            _ => return Err("字段名必须是字符串".to_string()),
+                        };
+                        let known = self
+                            .classes
+                            .get(&c)
+                            .map(|i| i.def.fields.iter().any(|f| f.name == fname))
+                            .unwrap_or(false);
+                        if !known {
+                            return Err(format!("java.lang.NoSuchFieldException: {fname}"));
+                        }
+                        return Ok(Value::ClassRef(format!("@field:{c}:{fname}")));
                     }
                     _ => {}
                 }

@@ -103,6 +103,13 @@ internal object JavaBridge {
 
     @JvmStatic
     fun callStatic(className: String, name: String, args: Array<Any?>): Any? {
+        // `Class.forName(String)` 是 @CallerSensitive：通过 Method.invoke 反射调用时，
+        // 调用者帧全部来自 JDK 反射，解析出的 classloader 为 null（BootClassLoader），
+        // 于是 App 自身的类会抛 ClassNotFoundException。这里直接按脚本语义查找。
+        if (name == "forName" && args.size == 1 && resolveClass(className) === Class::class.java) {
+            val n = args[0] as? String ?: throw IllegalArgumentException("类名必须是字符串")
+            return forName(n)
+        }
         val cls = resolveClass(className) ?: throw IllegalArgumentException("找不到类: $className")
         val method = findMethod(cls, name, args)
             ?: throw IllegalArgumentException("$className 没有可匹配的静态方法 $name/${args.size}")
@@ -734,6 +741,15 @@ internal object JavaBridge {
         }
         if (value is Char && type == String::class.java) return value.toString()
         return value
+    }
+
+    private fun forName(name: String): Class<*> {
+        try {
+            return Class.forName(name, true, JavaBridge::class.java.classLoader)
+        } catch (_: Throwable) {
+        }
+        // 兜底：嵌套类 / 基本类型 / 常见包前缀。
+        return resolveClass(name) ?: throw ClassNotFoundException(name)
     }
 
     private fun resolveClass(name: String): Class<*>? {
