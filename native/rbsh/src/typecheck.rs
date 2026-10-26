@@ -4,6 +4,7 @@
 //! 以及类型参数的边界与数量。无法推断的表达式保持动态语义，不报错。
 
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use jni::JNIEnv;
 
@@ -464,7 +465,7 @@ impl<'a, 'local> Ctx<'a, 'local> {
         name: &str,
         argc: usize,
         is_static: bool,
-    ) -> Option<MethodDef> {
+    ) -> Option<Rc<MethodDef>> {
         let mut cur = Some(def.name.clone());
         let mut seen = HashSet::new();
         while let Some(cname) = cur {
@@ -2166,7 +2167,7 @@ fn unify(
     }
 }
 
-fn find_script_ctor(def: &ClassDef, argc: usize) -> Option<MethodDef> {
+fn find_script_ctor(def: &ClassDef, argc: usize) -> Option<Rc<MethodDef>> {
     def.ctors.iter().find(|c| {
         let arity = if c.varargs {
             argc + 1 >= c.params.len()

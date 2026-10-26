@@ -2,6 +2,7 @@
 
 use crate::ast::*;
 use crate::lexer::{tokenize, Tok, Token, P};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// 匿名类名后缀，跨多次 eval 保持唯一，避免覆盖旧的匿名类定义。
@@ -2008,7 +2009,7 @@ impl Parser {
                         ty: t.clone(),
                     })
                     .collect();
-                def.ctors.push(MethodDef {
+                def.ctors.push(Rc::new(MethodDef {
                     name: name.to_string(),
                     type_params: Vec::new(),
                     params: ctor_params,
@@ -2017,7 +2018,7 @@ impl Parser {
                     is_static: false,
                     is_abstract: false,
                     body,
-                });
+                }));
                 continue;
             }
 
@@ -2026,7 +2027,7 @@ impl Parser {
                 self.pos += 1;
                 let mut m = self.parse_method_rest(name.to_string(), Vec::new(), None)?;
                 m.is_static = false;
-                def.ctors.push(m);
+                def.ctors.push(Rc::new(m));
                 continue;
             }
 
@@ -2048,7 +2049,7 @@ impl Parser {
                             Some(ty),
                         )?;
                         m.is_static = explicit_static;
-                        def.methods.push(m);
+                        def.methods.push(Rc::new(m));
                         continue;
                     }
                     // 字段（支持 `int a, b;` 与 `int a[];`）
@@ -2084,7 +2085,7 @@ impl Parser {
                 let mname = self.expect_ident()?;
                 let mut m = self.parse_method_rest(mname, type_params, None)?;
                 m.is_static = explicit_static;
-                def.methods.push(m);
+                def.methods.push(Rc::new(m));
                 continue;
             }
 
@@ -2185,7 +2186,7 @@ impl Parser {
                 .iter()
                 .any(|m| m.name == *p && m.params.is_empty())
             {
-                def.methods.push(MethodDef {
+                def.methods.push(Rc::new(MethodDef {
                     name: p.clone(),
                     type_params: Vec::new(),
                     params: Vec::new(),
@@ -2194,7 +2195,7 @@ impl Parser {
                     is_static: false,
                     is_abstract: false,
                     body: vec![Stmt::Return(Some(Expr::Var(p.clone())))],
-                });
+                }));
             }
         }
 
@@ -2221,7 +2222,7 @@ impl Parser {
                     ty: t.clone(),
                 })
                 .collect();
-            def.ctors.push(MethodDef {
+            def.ctors.push(Rc::new(MethodDef {
                 name: name.clone(),
                 type_params: Vec::new(),
                 params: ctor_params,
@@ -2230,7 +2231,7 @@ impl Parser {
                 is_static: false,
                 is_abstract: false,
                 body: ctor_body,
-            });
+            }));
         }
         Ok(Stmt::Class(def))
     }

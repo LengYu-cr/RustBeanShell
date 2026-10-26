@@ -11,6 +11,38 @@ use crate::ast::*;
 use crate::java;
 use crate::parser;
 
+/// FNV-1a 哈希器：脚本变量名通常很短，SipHash 的固定开销远大于实际哈希成本。
+/// 这里只用于作用域表这类内部结构，不涉及安全场景。
+pub struct FastHasher(u64);
+
+impl Default for FastHasher {
+    #[inline]
+    fn default() -> Self {
+        FastHasher(0xcbf2_9ce4_8422_2325)
+    }
+}
+
+impl std::hash::Hasher for FastHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100_0000_01b3);
+        }
+        self.0 = h;
+    }
+}
+
+/// 作用域表：变量名 → 值。使用 FNV 哈希，且 BuildHasherDefault 为零大小类型，
+/// 建表时不需要初始化随机种子。
+type ScopeMap = HashMap<String, Value, std::hash::BuildHasherDefault<FastHasher>>;
+
 pub struct ScriptInstance {
     pub class: String,
     pub fields: HashMap<String, Value>,
@@ -19,7 +51,7 @@ pub struct ScriptInstance {
 pub struct Closure {
     pub params: Vec<Param>,
     pub body: LambdaBody,
-    pub captured: Vec<HashMap<String, Value>>,
+    pub captured: Vec<ScopeMap>,
     pub this_obj: Option<Value>,
     pub this_class: Option<String>,
 }
@@ -87,8 +119,8 @@ enum LoopAction {
 
 pub struct Session {
     host: GlobalRef,
-    scopes: Vec<HashMap<String, Value>>,
-    funcs: HashMap<String, FuncDef>,
+    scopes: Vec<ScopeMap>,
+    funcs: HashMap<String, Rc<FuncDef>>,
     imports: HashMap<String, String>,
     wildcards: Vec<String>,
     static_imports: Vec<(String, Option<String>)>,
@@ -335,7 +367,7 @@ fn arity_ok(nparams: usize, varargs: bool, nargs: usize) -> bool {
     }
 }
 
-fn bind_params(scope: &mut HashMap<String, Value>, params: &[Param], varargs: bool, args: &[Value]) {
+fn bind_params(scope: &mut ScopeMap, params: &[Param], varargs: bool, args: &[Value]) {
     if varargs {
         let fixed = params.len().saturating_sub(1);
         for (i, p) in params.iter().enumerate() {
@@ -422,7 +454,7 @@ impl Session {
     pub fn new(host: GlobalRef) -> Session {
         Session {
             host,
-            scopes: vec![HashMap::new()],
+            scopes: vec![ScopeMap::default()],
             funcs: HashMap::new(),
             imports: HashMap::new(),
             wildcards: Vec::new(),
@@ -450,7 +482,7 @@ impl Session {
         for s in &stmts {
             match s {
                 Stmt::Func(f) => {
-                    self.funcs.insert(f.name.clone(), f.clone());
+                    self.funcs.insert(f.name.clone(), Rc::new(f.clone()));
                 }
                 Stmt::Class(def) => {
                     self.insert_class_tree(def, None);
@@ -616,10 +648,10 @@ impl Session {
         class: &str,
         name: &str,
         visited: &mut Vec<String>,
-    ) -> Option<(String, MethodDef)> {
+    ) -> Option<(String, Rc<MethodDef>)> {
         // 具体实现优先；抽象声明只作兜底。否则 implements A, B（A 抽象、B 有 default）时
         // 会命中 A 的抽象声明并抛出 AbstractMethodError，而正确语义是使用 B 的 default。
-        let mut fallback: Option<(String, MethodDef)> = None;
+        let mut fallback: Option<(String, Rc<MethodDef>)> = None;
         if let Some(hit) = self.search_instance_method(class, name, visited, &mut fallback) {
             return Some(hit);
         }
@@ -631,8 +663,8 @@ impl Session {
         class: &str,
         name: &str,
         visited: &mut Vec<String>,
-        fallback: &mut Option<(String, MethodDef)>,
-    ) -> Option<(String, MethodDef)> {
+        fallback: &mut Option<(String, Rc<MethodDef>)>,
+    ) -> Option<(String, Rc<MethodDef>)> {
         if visited.iter().any(|c| c == class) {
             return None;
         }
@@ -662,7 +694,7 @@ impl Session {
         None
     }
 
-    fn find_method_owner(&self, class: &str, name: &str) -> Option<(String, MethodDef)> {
+    fn find_method_owner(&self, class: &str, name: &str) -> Option<(String, Rc<MethodDef>)> {
         let mut visited = Vec::new();
         self.find_instance_method(class, name, &mut visited)
     }
@@ -672,7 +704,7 @@ impl Session {
         class: &str,
         name: &str,
         visited: &mut Vec<String>,
-    ) -> Option<(String, MethodDef)> {
+    ) -> Option<(String, Rc<MethodDef>)> {
         if visited.iter().any(|c| c == class) {
             return None;
         }
@@ -696,12 +728,12 @@ impl Session {
         None
     }
 
-    fn find_static_method(&self, class: &str, name: &str) -> Option<(String, MethodDef)> {
+    fn find_static_method(&self, class: &str, name: &str) -> Option<(String, Rc<MethodDef>)> {
         let mut visited = Vec::new();
         self.find_static_method_in(class, name, &mut visited)
     }
 
-    fn find_ctor(&self, class: &str, args: &[Value]) -> Option<(String, MethodDef)> {
+    fn find_ctor(&self, class: &str, args: &[Value]) -> Option<(String, Rc<MethodDef>)> {
         let chain = self.class_chain(class);
         for c in chain.iter().rev() {
             if let Some(info) = self.classes.get(c) {
@@ -968,7 +1000,7 @@ impl Session {
         args: &[Value],
     ) -> Result<(), String> {
         self.enter()?;
-        let mut scope = HashMap::new();
+        let mut scope = ScopeMap::default();
         bind_params(&mut scope, &m.params, m.varargs, args);
         self.scopes.push(scope);
         self.this_stack.push(this.clone());
@@ -1060,7 +1092,7 @@ impl Session {
             ));
         }
         self.enter()?;
-        let mut scope = HashMap::new();
+        let mut scope = ScopeMap::default();
         bind_params(&mut scope, &m.params, m.varargs, args);
         self.scopes.push(scope);
         self.this_stack.push(this.clone());
@@ -1088,7 +1120,7 @@ impl Session {
         args: &[Value],
     ) -> Result<Value, String> {
         self.enter()?;
-        let mut scope = HashMap::new();
+        let mut scope = ScopeMap::default();
         bind_params(&mut scope, &m.params, m.varargs, args);
         self.scopes.push(scope);
         self.class_stack.push(owner.to_string());
@@ -1113,7 +1145,7 @@ impl Session {
         args: &[Value],
     ) -> Result<Value, String> {
         self.enter()?;
-        let mut scope = HashMap::new();
+        let mut scope = ScopeMap::default();
         bind_params(&mut scope, &f.params, f.varargs, args);
         self.scopes.push(scope);
         let r = self.exec_list(env, &f.body);
@@ -1286,7 +1318,7 @@ impl Session {
         vals: &[Value],
     ) -> Result<Value, String> {
         self.enter()?;
-        let mut scope = HashMap::new();
+        let mut scope = ScopeMap::default();
         bind_params(&mut scope, &c.params, false, vals);
         let saved_scopes = std::mem::replace(&mut self.scopes, c.captured.clone());
         let saved_this = std::mem::replace(
@@ -1409,7 +1441,7 @@ impl Session {
     }
 
     fn exec_block(&mut self, env: &mut JNIEnv, stmts: &[Stmt]) -> Rt {
-        self.scopes.push(HashMap::new());
+        self.scopes.push(ScopeMap::default());
         let r = self.exec_list(env, stmts);
         self.scopes.pop();
         r
@@ -1460,7 +1492,7 @@ impl Session {
                 update,
                 body,
             } => {
-                self.scopes.push(HashMap::new());
+                self.scopes.push(ScopeMap::default());
                 let r = self.exec_for(env, init, cond, update, body, None);
                 self.scopes.pop();
                 r
@@ -1517,7 +1549,7 @@ impl Session {
             }
             Stmt::Switch { subject, sections } => self.exec_switch(env, subject, sections, None),
             Stmt::Func(f) => {
-                self.funcs.insert(f.name.clone(), f.clone());
+                self.funcs.insert(f.name.clone(), Rc::new(f.clone()));
                 Ok(Flow::Normal)
             }
             Stmt::Import { name, is_static } => {
@@ -1539,7 +1571,7 @@ impl Session {
                     update,
                     body,
                 } => {
-                    self.scopes.push(HashMap::new());
+                    self.scopes.push(ScopeMap::default());
                     let r = self.exec_for(env, init, cond, update, body, Some(label));
                     self.scopes.pop();
                     r
@@ -1685,7 +1717,7 @@ impl Session {
             other => java::iterate(env, other)?,
         };
         for item in items {
-            self.scopes.push(HashMap::new());
+            self.scopes.push(ScopeMap::default());
             self.declare_last(name, item);
             let r = self.exec_stmt(env, body);
             self.scopes.pop();
@@ -1709,7 +1741,7 @@ impl Session {
     ) -> Rt {
         // 新的 try 是新的异常上下文，先清掉外层遗留的异常对象。
         java::clear_throwable();
-        self.scopes.push(HashMap::new());
+        self.scopes.push(ScopeMap::default());
         let mut declared: Vec<Value> = Vec::new();
         let mut result: Rt = Ok(Flow::Normal);
         for r in resources {
@@ -1765,7 +1797,7 @@ impl Session {
             };
             for c in catches {
                 if catch_matches(env, &c.types, &exc, &msg) {
-                    self.scopes.push(HashMap::new());
+                    self.scopes.push(ScopeMap::default());
                     if !c.var.is_empty() {
                         self.declare_last(&c.var, exc.clone());
                     }
@@ -1840,13 +1872,13 @@ impl Session {
         env: &mut JNIEnv,
         subj: &Value,
         sections: &[SwitchSection],
-    ) -> Result<(Option<usize>, Option<usize>, HashMap<String, Value>), String> {
+    ) -> Result<(Option<usize>, Option<usize>, ScopeMap), String> {
         let mut default_idx: Option<usize> = None;
         for (i, sec) in sections.iter().enumerate() {
             match sec {
                 SwitchSection::Case { labels, guard, .. } => {
                     for l in labels {
-                        let mut bindings = HashMap::new();
+                        let mut bindings = ScopeMap::default();
                         let matched = match l {
                             SwitchLabel::Expr(e) => {
                                 // 枚举 switch 允许省略类名：`case RED:`。
@@ -1896,7 +1928,7 @@ impl Session {
                 SwitchSection::Default { .. } => default_idx = Some(i),
             }
         }
-        Ok((None, default_idx, HashMap::new()))
+        Ok((None, default_idx, ScopeMap::default()))
     }
 
     /// 在绑定的临时作用域中求值 `when` 守卫。
@@ -1904,7 +1936,7 @@ impl Session {
         &mut self,
         env: &mut JNIEnv,
         guard: &Expr,
-        bindings: &HashMap<String, Value>,
+        bindings: &ScopeMap,
     ) -> Result<bool, String> {
         self.scopes.push(bindings.clone());
         let r = self.eval(env, guard);
@@ -1918,7 +1950,7 @@ impl Session {
         env: &mut JNIEnv,
         v: &Value,
         p: &Pattern,
-        out: &mut HashMap<String, Value>,
+        out: &mut ScopeMap,
     ) -> Result<bool, String> {
         match p {
             Pattern::Type {
@@ -2332,7 +2364,7 @@ impl Session {
             }
             Expr::InstanceOfPattern(inner, pattern) => {
                 let v = self.eval(env, inner)?;
-                let mut binds = HashMap::new();
+                let mut binds = ScopeMap::default();
                 let ok = self.match_pattern(env, &v, pattern, &mut binds)?;
                 if ok {
                     for (name, val) in binds {
@@ -2602,13 +2634,17 @@ impl Session {
                 if let Some(path) = dotted_path(obj) {
                     // 首段是变量则说明是对象方法调用；否则先尝试当成类名做静态调用。
                     if self.lookup_opt(dotted_head(&path)).is_none() {
-                        let script_cls = self.script_class_name(&path).is_some();
-                        let full = self.resolve_class_name(env, &path);
-                        if script_cls || java::is_class(env, &full) {
+                        // 脚本类优先：命中时不必再做 Java 类名解析（通配导入下每次都要查 JVM）。
+                        let is_script = self.script_class_name(&path).is_some();
+                        if is_script || {
+                            let full = self.resolve_class_name(env, &path);
+                            java::is_class(env, &full)
+                        } {
                             let vals = self.eval_args(env, args)?;
                             if let Some(v) = self.call_static_script(env, &path, name, &vals)? {
                                 return Ok(v);
                             }
+                            let full = self.resolve_class_name(env, &path);
                             return java::call_static(env, &full, name, &vals);
                         }
                     }

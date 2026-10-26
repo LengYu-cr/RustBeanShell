@@ -1,5 +1,7 @@
 //! 抽象语法树。
 
+use std::rc::Rc;
+
 /// 泛型类型引用：保留原始类型名、泛型实参与数组维度。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TypeRef {
@@ -255,8 +257,9 @@ pub struct ClassDef {
     pub super_type: Option<TypeRef>,
     pub interface_types: Vec<TypeRef>,
     pub fields: Vec<FieldDef>,
-    pub methods: Vec<MethodDef>,
-    pub ctors: Vec<MethodDef>,
+    /// 方法定义在解析后不可变，用 `Rc` 共享，方法查找时克隆为 O(1)。
+    pub methods: Vec<Rc<MethodDef>>,
+    pub ctors: Vec<Rc<MethodDef>>,
     pub enum_consts: Vec<EnumConst>,
     pub static_init: Vec<Stmt>,
     /// record 类型：字段即组件，toString/equals/hashCode 由解释器内建。
