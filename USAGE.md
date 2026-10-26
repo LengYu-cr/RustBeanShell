@@ -306,7 +306,8 @@ open module com.example.open {
 - 注解只跳过不保留：`@Override` 等脚本侧注解不会进入运行时元数据，反射检测为 `false`。
 - 脚本类没有真实类文件，`isRecord()` / `isSealed()` 等 `java.lang.Class` 元数据查不到。
 - 脚本类泛型按擦除处理；Java 类的泛型签名可通过 `JavaBridge` 的 `typeParams` / `genericMethod` / `genericConstructor` / `genericField` 查询。
-- 变量声明不做隐式窄化/拓宽：`long x = 5;` 里的 `x` 运行时仍是 `int` 值。需要真正的 `long` 语义时写字面量后缀（`long x = 5L;`），或由含 `long` 的表达式推导。
+- 变量声明只对齐数值类型，不做引用类型转换：`long x = 5;` 得到 `Long`、`double d = 1;` 得到 `Double`、`int i = 5L;` 在值放得下时收窄成 `Integer`（超出范围仍保留 `Long`，不会静默丢数据）；`Object o = 3;` 这类引用声明仍按装箱规则走。
+- 局部变量必须先初始化，`int x;` 之后直接读会被类型检查拒绝（与 Java 一致）。
 
 ---
 

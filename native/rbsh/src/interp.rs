@@ -402,6 +402,51 @@ fn is_primitive_type(name: &str) -> bool {
     )
 }
 
+/// 声明期类型对齐：让变量的运行时类型与声明的数值类型一致。
+/// - 拓宽：`long x = 5;` → long，`double d = 1;` → double
+/// - 窄化：`int x = 5L;` → int，但只在值能无损放下时收窄，超出范围保持 long 以免静默丢数据
+fn coerce_decl(ty: &TypeRef, v: Value) -> Value {
+    if ty.dims > 0 {
+        return v;
+    }
+    // 整型窄化共用：值在目标范围内才收窄。
+    let narrow = |i: i64, lo: i64, hi: i64| {
+        if i >= lo && i <= hi {
+            Value::Int(i)
+        } else {
+            Value::Long(i)
+        }
+    };
+    match raw_simple(&ty.raw) {
+        "long" => match v {
+            Value::Int(i) => Value::Long(i),
+            Value::Char(c) => Value::Long(c as i64),
+            other => other,
+        },
+        "int" => match v {
+            Value::Long(i) => narrow(i, i32::MIN as i64, i32::MAX as i64),
+            Value::Char(c) => Value::Int(c as i64),
+            other => other,
+        },
+        "short" => match v {
+            Value::Long(i) => narrow(i, i16::MIN as i64, i16::MAX as i64),
+            Value::Char(c) => narrow(c as i64, i16::MIN as i64, i16::MAX as i64),
+            other => other,
+        },
+        "byte" => match v {
+            Value::Long(i) => narrow(i, i8::MIN as i64, i8::MAX as i64),
+            Value::Char(c) => narrow(c as i64, i8::MIN as i64, i8::MAX as i64),
+            other => other,
+        },
+        "float" | "double" => match v {
+            Value::Int(i) | Value::Long(i) => Value::Float(i as f64),
+            Value::Char(c) => Value::Float(c as i64 as f64),
+            other => other,
+        },
+        _ => v,
+    }
+}
+
 /// 形参签名相同即视为同一重载（后定义者覆盖前者）。
 fn same_signature(a: &FuncDef, b: &FuncDef) -> bool {
     a.varargs == b.varargs
@@ -1220,7 +1265,7 @@ impl Session {
         for f in &def.fields {
             if f.is_static {
                 if let Some(e) = &f.init {
-                    let v = self.eval(env, e)?;
+                    let v = coerce_decl(&f.ty, self.eval(env, e)?);
                     self.put_static(class, &f.name, v);
                 }
             }
@@ -1298,7 +1343,7 @@ impl Session {
     ) -> Result<(), String> {
         for f in fields {
             if let Some(e) = &f.init {
-                let v = self.eval(env, e)?;
+                let v = coerce_decl(&f.ty, self.eval(env, e)?);
                 let mut b = inst.borrow_mut();
                 b.fields.insert(f.name.clone(), v);
             }
@@ -1848,7 +1893,7 @@ impl Session {
             Stmt::Decl(items) => {
                 for item in items {
                     let v = match &item.init {
-                        Some(e) => self.eval(env, e)?,
+                        Some(e) => coerce_decl(&item.ty, self.eval(env, e)?),
                         None => Value::Null,
                     };
                     self.declare_last(&item.name, v);
@@ -1883,11 +1928,11 @@ impl Session {
                 r
             }
             Stmt::ForEach {
-                ty: _,
+                ty,
                 name,
                 iter,
                 body,
-            } => self.exec_for_each(env, name, iter, body, None),
+            } => self.exec_for_each(env, ty.as_ref(), name, iter, body, None),
             Stmt::Return(e) => {
                 let v = match e {
                     Some(x) => self.eval(env, x)?,
@@ -1962,11 +2007,11 @@ impl Session {
                     r
                 }
                 Stmt::ForEach {
-                    ty: _,
+                    ty,
                     name,
                     iter,
                     body,
-                } => self.exec_for_each(env, name, iter, body, Some(label)),
+                } => self.exec_for_each(env, ty.as_ref(), name, iter, body, Some(label)),
                 Stmt::Switch { subject, sections } => {
                     self.exec_switch(env, subject, sections, Some(label))
                 }
@@ -2084,6 +2129,7 @@ impl Session {
     fn exec_for_each(
         &mut self,
         env: &mut JNIEnv,
+        ty: Option<&TypeRef>,
         name: &str,
         iter: &Expr,
         body: &Stmt,
@@ -2104,6 +2150,10 @@ impl Session {
         };
         for item in items {
             self.scopes.push(ScopeMap::default());
+            let item = match ty {
+                Some(t) => coerce_decl(t, item),
+                None => item,
+            };
             self.declare_last(name, item);
             let r = self.exec_stmt(env, body);
             self.scopes.pop();
