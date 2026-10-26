@@ -438,6 +438,13 @@ fn coerce_decl(ty: &TypeRef, v: Value) -> Value {
             Value::Char(c) => narrow(c as i64, i8::MIN as i64, i8::MAX as i64),
             other => other,
         },
+        "char" => match v {
+            // 只有能放进 char（u16）的非负整数才转字符，其余保持原值。
+            Value::Int(i) | Value::Long(i) if i >= 0 && i <= u16::MAX as i64 => {
+                Value::Char(char::from_u32(i as u32).unwrap_or('\0'))
+            }
+            other => other,
+        },
         "float" | "double" => match v {
             Value::Int(i) | Value::Long(i) => Value::Float(i as f64),
             Value::Char(c) => Value::Float(c as i64 as f64),
@@ -1297,8 +1304,9 @@ impl Session {
             for c in &chain {
                 self.init_instance_fields(env, c, &rc)?;
             }
-            let this = Value::ScriptObj(rc);
+            let this = Value::ScriptObj(rc.clone());
             self.call_ctor_chain(env, &key, &this, args)?;
+            self.coerce_record_components(&key, &rc);
             return Ok(this);
         }
         let full = self.resolve_class_name(env, name);
@@ -1602,6 +1610,27 @@ impl Session {
             .get(class)
             .map(|i| i.def.components.clone())
             .unwrap_or_default()
+    }
+
+    /// 构造完成后把 record 组件按声明类型对齐，保证 `record R(long v)` 的 `v` 是 Long。
+    /// 显式/紧凑构造器可能写入与声明类型不一致的值，这里统一收口。
+    fn coerce_record_components(&mut self, class: &str, inst: &Rc<RefCell<ScriptInstance>>) {
+        let pairs: Vec<(String, TypeRef)> = match self.classes.get(class) {
+            Some(i) if i.def.is_record => i
+                .def
+                .components
+                .iter()
+                .cloned()
+                .zip(i.def.component_types.iter().cloned())
+                .collect(),
+            _ => return,
+        };
+        let mut b = inst.borrow_mut();
+        for (name, ty) in pairs {
+            if let Some(v) = b.fields.get(&name).cloned() {
+                b.fields.insert(name, coerce_decl(&ty, v));
+            }
+        }
     }
 
     /// record 的内建 toString：`Name[a=1, b=2]`

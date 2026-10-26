@@ -307,6 +307,7 @@ open module com.example.open {
 - 脚本类没有真实类文件，`isRecord()` / `isSealed()` 等 `java.lang.Class` 元数据查不到。
 - 脚本类泛型按擦除处理；Java 类的泛型签名可通过 `JavaBridge` 的 `typeParams` / `genericMethod` / `genericConstructor` / `genericField` 查询。
 - 变量声明只对齐数值类型，不做引用类型转换：`long x = 5;` 得到 `Long`、`double d = 1;` 得到 `Double`、`int i = 5L;` 在值放得下时收窄成 `Integer`（超出范围仍保留 `Long`，不会静默丢数据）；`Object o = 3;` 这类引用声明仍按装箱规则走。
+- record 组件同样按声明类型对齐：`record R(long v)` 的 `v` 构造后一定是 `Long`，紧凑/显式构造器写入的值也会被收口；因此 `equals`/`hashCode`/`toString` 与解构模式 `instanceof R(long n)` 都基于对齐后的值。
 - 局部变量必须先初始化，`int x;` 之后直接读会被类型检查拒绝（与 Java 一致）。
 
 ---
