@@ -303,6 +303,8 @@ fn eq_values(env: &JNIEnv, l: &Value, r: &Value) -> bool {
         (Value::ClassRef(a), Value::ClassRef(b)) => a == b,
         (Value::MethodRef(ta, na), Value::MethodRef(tb, nb)) => na == nb && eq_values(env, ta, tb),
         (Value::Char(_), Value::Str(_)) | (Value::Str(_), Value::Char(_)) => false,
+        // 整数（int/long）按位精确比较，避免落进 f64 后超过 2^53 丢精度。
+        (Value::Int(a) | Value::Long(a), Value::Int(b) | Value::Long(b)) => a == b,
         (a, b) => match (as_f64(a), as_f64(b)) {
             (Some(x), Some(y)) => x == y,
             _ => false,
