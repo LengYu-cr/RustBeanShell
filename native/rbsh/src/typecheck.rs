@@ -52,7 +52,7 @@ struct VarInfo {
 struct Ctx<'a, 'local> {
     env: &'a mut JNIEnv<'local>,
     classes: HashMap<String, ClassDef>,
-    funcs: HashMap<String, FuncDef>,
+    funcs: HashMap<String, Vec<FuncDef>>,
     imports: HashMap<String, String>,
     wildcards: Vec<String>,
     /// 普通变量作用域。
@@ -70,7 +70,7 @@ struct Ctx<'a, 'local> {
 impl<'a, 'local> Ctx<'a, 'local> {
     fn new(env: &'a mut JNIEnv<'local>, stmts: &[Stmt]) -> Self {
         let mut classes = HashMap::new();
-        let mut funcs = HashMap::new();
+        let mut funcs: HashMap<String, Vec<FuncDef>> = HashMap::new();
         let mut imports = HashMap::new();
         let mut wildcards = Vec::new();
         for s in stmts {
@@ -79,7 +79,20 @@ impl<'a, 'local> Ctx<'a, 'local> {
                     register_class(&mut classes, d, None);
                 }
                 Stmt::Func(f) => {
-                    funcs.insert(f.name.clone(), f.clone());
+                    // 顶层函数允许同名重载：按形参签名登记，同签名覆盖。
+                    let list = funcs.entry(f.name.clone()).or_insert_with(Vec::new);
+                    let same = list.iter().position(|x| {
+                        x.varargs == f.varargs
+                            && x.params.len() == f.params.len()
+                            && x.params
+                                .iter()
+                                .zip(f.params.iter())
+                                .all(|(a, b)| a.ty.raw == b.ty.raw && a.ty.dims == b.ty.dims)
+                    });
+                    match same {
+                        Some(i) => list[i] = f.clone(),
+                        None => list.push(f.clone()),
+                    }
                 }
                 Stmt::Import { name, is_static } => {
                     if !is_static {
@@ -448,8 +461,11 @@ impl<'a, 'local> Ctx<'a, 'local> {
             }
             out.push(c.clone());
             if let Some(d) = self.classes.get(simple_name(&c)) {
-                if let Some(s) = &d.super_name {
-                    stack.push(s.clone());
+                // 没有显式 extends 的脚本类/接口隐含继承 java.lang.Object，
+                // 否则泛型上界 Object 会被误判为不满足。
+                match &d.super_name {
+                    Some(s) => stack.push(s.clone()),
+                    None => stack.push("java.lang.Object".to_string()),
                 }
                 for i in &d.interfaces {
                     stack.push(i.clone());
@@ -1580,8 +1596,32 @@ impl<'a, 'local> Ctx<'a, 'local> {
         match callee {
             Expr::Member(recv, name) => self.infer_method_call(recv, name, &arg_tys, explicit),
             Expr::Var(name) => {
-                if let Some(f) = self.funcs.get(name).cloned() {
-                    return self.check_func_call(&f, &arg_tys, explicit);
+                if let Some(list) = self.funcs.get(name).cloned() {
+                    if list.len() == 1 {
+                        return self.check_func_call(&list[0], &arg_tys, explicit);
+                    }
+                    let cands: Vec<FuncDef> = list
+                        .into_iter()
+                        .filter(|f| {
+                            if f.varargs {
+                                arg_tys.len() + 1 >= f.params.len()
+                            } else {
+                                arg_tys.len() == f.params.len()
+                            }
+                        })
+                        .collect();
+                    match cands.len() {
+                        1 => return self.check_func_call(&cands[0], &arg_tys, explicit),
+                        // 多个候选：只按第一个返回声明类型，跳过实参检查，避免误报阻断整脚本。
+                        n if n > 1 => {
+                            return Ok(cands[0]
+                                .ret
+                                .as_ref()
+                                .map(|r| Ty::Ref(r.clone()))
+                                .unwrap_or(Ty::Unknown))
+                        }
+                        _ => return Ok(Ty::Unknown),
+                    }
                 }
                 Ok(Ty::Unknown)
             }

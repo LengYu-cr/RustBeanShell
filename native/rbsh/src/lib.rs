@@ -132,6 +132,57 @@ pub extern "system" fn Java_me_lengyu_rbsh_engine_NativeBsh_nativeLambdaCall(
 }
 
 #[no_mangle]
+pub extern "system" fn Java_me_lengyu_rbsh_engine_NativeBsh_nativeScriptCall(
+    mut env: JNIEnv,
+    _this: JObject,
+    handle: jlong,
+    script_id: jlong,
+    method: JString,
+    args: JObjectArray,
+) -> jobject {
+    if handle == 0 {
+        return std::ptr::null_mut();
+    }
+    java::set_current_session(handle);
+    let outcome = catch_unwind(AssertUnwindSafe(|| -> Result<jobject, String> {
+        let name = env
+            .get_string(&method)
+            .map(|s| s.to_string_lossy().into_owned())
+            .map_err(|e| e.to_string())?;
+        let mut vals: Vec<interp::Value> = Vec::new();
+        if !args.is_null() {
+            let len = env.get_array_length(&args).map_err(|e| e.to_string())?;
+            vals.reserve(len as usize);
+            for i in 0..len {
+                let el = env
+                    .get_object_array_element(&args, i)
+                    .map_err(|e| e.to_string())?;
+                vals.push(java::from_java(&mut env, el)?);
+            }
+        }
+        let session = unsafe { &mut *(handle as *mut Session) };
+        let result = session.call_script_obj_by_id(&mut env, script_id, &name, &vals)?;
+        let obj = java::to_java(&mut env, &result)?;
+        let local = env.new_local_ref(&obj).map_err(|e| e.to_string())?;
+        Ok(local.into_raw())
+    }));
+    match outcome {
+        Ok(Ok(raw)) => raw,
+        Ok(Err(msg)) => {
+            let _ = env.throw_new("java/lang/RuntimeException", msg);
+            std::ptr::null_mut()
+        }
+        Err(_) => {
+            let _ = env.throw_new(
+                "java/lang/RuntimeException",
+                "脚本对象回调内部错误（panic）",
+            );
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
 pub extern "system" fn Java_me_lengyu_rbsh_engine_NativeBsh_nativeDestroy(
     _env: JNIEnv,
     _this: JObject,

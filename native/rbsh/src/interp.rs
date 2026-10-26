@@ -108,7 +108,7 @@ enum Flow {
 
 type Rt = Result<Flow, String>;
 
-const MAX_DEPTH: usize = 200;
+const MAX_DEPTH: usize = 500;
 
 enum LoopAction {
     Next,
@@ -120,12 +120,16 @@ enum LoopAction {
 pub struct Session {
     host: GlobalRef,
     scopes: Vec<ScopeMap>,
-    funcs: HashMap<String, Rc<FuncDef>>,
+    /// 顶层函数支持重载：同名函数按形参签名区分。
+    funcs: HashMap<String, Vec<Rc<FuncDef>>>,
     imports: HashMap<String, String>,
     wildcards: Vec<String>,
     static_imports: Vec<(String, Option<String>)>,
     classes: HashMap<String, ClassInfo>,
     this_stack: Vec<Value>,
+    /// 每个实例方法/构造器帧的局部作用域下界（该帧第一个作用域的下标）。
+    /// 用来保证「方法局部变量 → 当前实例字段 → 外层脚本变量」的解析顺序。
+    scope_floors: Vec<usize>,
     class_stack: Vec<String>,
     last_value: Value,
     depth: usize,
@@ -367,6 +371,36 @@ fn arity_ok(nparams: usize, varargs: bool, nargs: usize) -> bool {
     }
 }
 
+fn raw_simple(raw: &str) -> &str {
+    raw.rsplit('.').next().unwrap_or(raw)
+}
+
+/// 把类型引用还原成 Java 里的名字，例如 `int[]`、`java.util.List`。
+fn type_ref_name(t: &TypeRef) -> String {
+    let mut s = t.raw.clone();
+    for _ in 0..t.dims {
+        s.push_str("[]");
+    }
+    s
+}
+
+fn is_primitive_type(name: &str) -> bool {
+    matches!(
+        name,
+        "int" | "long" | "short" | "byte" | "char" | "boolean" | "float" | "double" | "void"
+    )
+}
+
+/// 形参签名相同即视为同一重载（后定义者覆盖前者）。
+fn same_signature(a: &FuncDef, b: &FuncDef) -> bool {
+    a.varargs == b.varargs
+        && a.params.len() == b.params.len()
+        && a.params
+            .iter()
+            .zip(b.params.iter())
+            .all(|(x, y)| x.ty.raw == y.ty.raw && x.ty.dims == y.ty.dims)
+}
+
 fn bind_params(scope: &mut ScopeMap, params: &[Param], varargs: bool, args: &[Value]) {
     if varargs {
         let fixed = params.len().saturating_sub(1);
@@ -461,6 +495,7 @@ impl Session {
             static_imports: Vec::new(),
             classes: HashMap::new(),
             this_stack: Vec::new(),
+            scope_floors: Vec::new(),
             class_stack: Vec::new(),
             last_value: Value::Null,
             depth: 0,
@@ -482,7 +517,7 @@ impl Session {
         for s in &stmts {
             match s {
                 Stmt::Func(f) => {
-                    self.funcs.insert(f.name.clone(), Rc::new(f.clone()));
+                    self.define_func(f);
                 }
                 Stmt::Class(def) => {
                     self.insert_class_tree(def, None);
@@ -643,108 +678,411 @@ impl Session {
         }
     }
 
-    fn find_instance_method(
+    /// 收集继承链上所有同名实例方法。派生类在前，具体实现与抽象声明分开返回，
+    /// 以便调用方先按重载择优、再回退到抽象声明（抛出 AbstractMethodError）。
+    fn collect_instance_methods(
         &self,
         class: &str,
         name: &str,
         visited: &mut Vec<String>,
-    ) -> Option<(String, Rc<MethodDef>)> {
-        // 具体实现优先；抽象声明只作兜底。否则 implements A, B（A 抽象、B 有 default）时
-        // 会命中 A 的抽象声明并抛出 AbstractMethodError，而正确语义是使用 B 的 default。
-        let mut fallback: Option<(String, Rc<MethodDef>)> = None;
-        if let Some(hit) = self.search_instance_method(class, name, visited, &mut fallback) {
-            return Some(hit);
-        }
-        fallback
-    }
-
-    fn search_instance_method(
-        &self,
-        class: &str,
-        name: &str,
-        visited: &mut Vec<String>,
-        fallback: &mut Option<(String, Rc<MethodDef>)>,
-    ) -> Option<(String, Rc<MethodDef>)> {
+        concrete: &mut Vec<(String, Rc<MethodDef>)>,
+        abstracts: &mut Vec<(String, Rc<MethodDef>)>,
+    ) {
         if visited.iter().any(|c| c == class) {
-            return None;
+            return;
         }
         visited.push(class.to_string());
-        let info = self.classes.get(class)?;
+        let info = match self.classes.get(class) {
+            Some(i) => i,
+            None => return,
+        };
         for m in &info.def.methods {
-            if !m.is_static && m.name == name {
-                if !m.is_abstract {
-                    return Some((class.to_string(), m.clone()));
-                }
-                if fallback.is_none() {
-                    *fallback = Some((class.to_string(), m.clone()));
-                }
-                break;
+            if m.is_static || m.name != name {
+                continue;
+            }
+            if m.is_abstract {
+                abstracts.push((class.to_string(), m.clone()));
+            } else {
+                concrete.push((class.to_string(), m.clone()));
             }
         }
         if let Some(sup) = &info.def.super_name {
-            if let Some(hit) = self.search_instance_method(sup, name, visited, fallback) {
-                return Some(hit);
-            }
+            self.collect_instance_methods(sup, name, visited, concrete, abstracts);
         }
         for i in &info.def.interfaces {
-            if let Some(hit) = self.search_instance_method(i, name, visited, fallback) {
-                return Some(hit);
-            }
+            self.collect_instance_methods(i, name, visited, concrete, abstracts);
         }
-        None
     }
 
-    fn find_method_owner(&self, class: &str, name: &str) -> Option<(String, Rc<MethodDef>)> {
-        let mut visited = Vec::new();
-        self.find_instance_method(class, name, &mut visited)
-    }
-
-    fn find_static_method_in(
+    fn collect_static_methods(
         &self,
         class: &str,
         name: &str,
         visited: &mut Vec<String>,
-    ) -> Option<(String, Rc<MethodDef>)> {
+        out: &mut Vec<(String, Rc<MethodDef>)>,
+    ) {
         if visited.iter().any(|c| c == class) {
-            return None;
+            return;
         }
         visited.push(class.to_string());
-        let info = self.classes.get(class)?;
+        let info = match self.classes.get(class) {
+            Some(i) => i,
+            None => return,
+        };
         for m in &info.def.methods {
             if m.is_static && m.name == name {
-                return Some((class.to_string(), m.clone()));
+                out.push((class.to_string(), m.clone()));
             }
         }
         if let Some(sup) = &info.def.super_name {
-            if let Some(hit) = self.find_static_method_in(sup, name, visited) {
-                return Some(hit);
-            }
+            self.collect_static_methods(sup, name, visited, out);
         }
         for i in &info.def.interfaces {
-            if let Some(hit) = self.find_static_method_in(i, name, visited) {
-                return Some(hit);
-            }
+            self.collect_static_methods(i, name, visited, out);
         }
-        None
     }
 
-    fn find_static_method(&self, class: &str, name: &str) -> Option<(String, Rc<MethodDef>)> {
+    /// 按实参类型选中最匹配的实例方法。
+    fn find_method_owner(
+        &self,
+        env: &mut JNIEnv,
+        class: &str,
+        name: &str,
+        args: &[Value],
+    ) -> Option<(String, Rc<MethodDef>)> {
         let mut visited = Vec::new();
-        self.find_static_method_in(class, name, &mut visited)
+        let mut concrete = Vec::new();
+        let mut abstracts = Vec::new();
+        self.collect_instance_methods(class, name, &mut visited, &mut concrete, &mut abstracts);
+        if let Some(hit) = self.pick_overload(env, &concrete, args) {
+            return Some(hit);
+        }
+        self.pick_overload(env, &abstracts, args)
     }
 
-    fn find_ctor(&self, class: &str, args: &[Value]) -> Option<(String, Rc<MethodDef>)> {
+    fn has_instance_method(&self, class: &str, name: &str) -> bool {
+        let mut visited = Vec::new();
+        let mut concrete = Vec::new();
+        let mut abstracts = Vec::new();
+        self.collect_instance_methods(class, name, &mut visited, &mut concrete, &mut abstracts);
+        !concrete.is_empty() || !abstracts.is_empty()
+    }
+
+    fn find_static_method(
+        &self,
+        env: &mut JNIEnv,
+        class: &str,
+        name: &str,
+        args: &[Value],
+    ) -> Option<(String, Rc<MethodDef>)> {
+        let mut visited = Vec::new();
+        let mut cands = Vec::new();
+        self.collect_static_methods(class, name, &mut visited, &mut cands);
+        self.pick_overload(env, &cands, args)
+    }
+
+    fn has_static_method(&self, class: &str, name: &str) -> bool {
+        let mut visited = Vec::new();
+        let mut cands = Vec::new();
+        self.collect_static_methods(class, name, &mut visited, &mut cands);
+        !cands.is_empty()
+    }
+
+    /// 方法形参类型名（供 `Method.getParameterTypes`）。
+    fn method_param_types(&mut self, env: &mut JNIEnv, owner: &str, name: &str) -> Vec<String> {
+        let script = self.classes.get(owner).and_then(|info| {
+            info.def
+                .methods
+                .iter()
+                .find(|m| m.name == name)
+                .map(|m| m.params.iter().map(|p| type_ref_name(&p.ty)).collect())
+        });
+        if let Some(v) = script {
+            return v;
+        }
+        let full = self.resolve_class_name(env, owner);
+        java::method_meta(env, &full, name)
+            .map(|m| m.into_iter().skip(2).collect())
+            .unwrap_or_default()
+    }
+
+    /// 方法返回类型名（构造器或无返回时为 None）。
+    fn method_return_type(&mut self, env: &mut JNIEnv, owner: &str, name: &str) -> Option<String> {
+        let script = self.classes.get(owner).and_then(|info| {
+            info.def
+                .methods
+                .iter()
+                .find(|m| m.name == name)
+                .and_then(|m| m.ret.as_ref().map(type_ref_name))
+        });
+        if script.is_some() {
+            return script;
+        }
+        let full = self.resolve_class_name(env, owner);
+        java::method_meta(env, &full, name).and_then(|m| m.get(1).cloned())
+    }
+
+    /// 方法修饰符位（脚本方法按 public + static/abstract 推导）。
+    fn method_modifiers(&mut self, env: &mut JNIEnv, owner: &str, name: &str) -> i32 {
+        let script = self.classes.get(owner).and_then(|info| {
+            info.def.methods.iter().find(|m| m.name == name).map(|m| {
+                let mut mods = 0x1; // PUBLIC
+                if m.is_static {
+                    mods |= 0x8;
+                }
+                if m.is_abstract {
+                    mods |= 0x400;
+                }
+                mods
+            })
+        });
+        if let Some(v) = script {
+            return v;
+        }
+        let full = self.resolve_class_name(env, owner);
+        java::method_meta(env, &full, name)
+            .and_then(|m| m.first().and_then(|s| s.parse().ok()))
+            .unwrap_or(1)
+    }
+
+    fn method_is_varargs(&self, owner: &str, name: &str) -> bool {
+        self.classes
+            .get(owner)
+            .and_then(|info| info.def.methods.iter().find(|m| m.name == name))
+            .map(|m| m.varargs)
+            .unwrap_or(false)
+    }
+
+    fn find_ctor(
+        &self,
+        env: &mut JNIEnv,
+        class: &str,
+        args: &[Value],
+    ) -> Option<(String, Rc<MethodDef>)> {
         let chain = self.class_chain(class);
         for c in chain.iter().rev() {
             if let Some(info) = self.classes.get(c) {
-                for m in &info.def.ctors {
-                    if arity_ok(m.params.len(), m.varargs, args.len()) {
-                        return Some((c.clone(), m.clone()));
-                    }
+                let cands: Vec<(String, Rc<MethodDef>)> = info
+                    .def
+                    .ctors
+                    .iter()
+                    .map(|m| (c.clone(), m.clone()))
+                    .collect();
+                if let Some(hit) = self.pick_overload(env, &cands, args) {
+                    return Some(hit);
                 }
             }
         }
         None
+    }
+
+    /// 候选只有一个时直接返回；多个时按形参与实参的匹配度打分取最高。
+    fn pick_overload(
+        &self,
+        env: &mut JNIEnv,
+        cands: &[(String, Rc<MethodDef>)],
+        args: &[Value],
+    ) -> Option<(String, Rc<MethodDef>)> {
+        if cands.is_empty() {
+            return None;
+        }
+        if cands.len() == 1 {
+            let (o, m) = &cands[0];
+            if arity_ok(m.params.len(), m.varargs, args.len()) {
+                return Some((o.clone(), m.clone()));
+            }
+            return None;
+        }
+        let mut best: Option<(i32, &(String, Rc<MethodDef>))> = None;
+        let mut arity_fallback: Option<&(String, Rc<MethodDef>)> = None;
+        for cand in cands {
+            if arity_fallback.is_none() && arity_ok(cand.1.params.len(), cand.1.varargs, args.len()) {
+                arity_fallback = Some(cand);
+            }
+            if let Some(s) = self.score_call(env, &cand.1.params, cand.1.varargs, args) {
+                if best.as_ref().map_or(true, |(b, _)| s > *b) {
+                    best = Some((s, cand));
+                }
+            }
+        }
+        if let Some((_, c)) = best {
+            return Some((c.0.clone(), c.1.clone()));
+        }
+        arity_fallback.map(|c| (c.0.clone(), c.1.clone()))
+    }
+
+    /// 重载打分：返回 None 表示该候选的参数列表不适用于当前实参。
+    fn score_call(
+        &self,
+        env: &mut JNIEnv,
+        params: &[Param],
+        varargs: bool,
+        args: &[Value],
+    ) -> Option<i32> {
+        if !varargs {
+            if params.len() != args.len() {
+                return None;
+            }
+            let mut total = 0;
+            for (p, a) in params.iter().zip(args.iter()) {
+                total += self.score_param(env, &p.ty, a)?;
+            }
+            return Some(total);
+        }
+        let fixed = params.len().checked_sub(1)?;
+        if args.len() < fixed {
+            return None;
+        }
+        let mut total = 0;
+        for i in 0..fixed {
+            total += self.score_param(env, &params[i].ty, &args[i])?;
+        }
+        let arr_ty = &params[fixed].ty;
+        // 末位实参本身就是数组时按整体传入，优先于逐个展开。
+        if args.len() == params.len() {
+            if let Some(s) = self.score_param(env, arr_ty, &args[fixed]) {
+                return Some(total + s + 2);
+            }
+        }
+        let elem_ty = TypeRef {
+            raw: arr_ty.raw.clone(),
+            args: arr_ty.args.clone(),
+            dims: arr_ty.dims.saturating_sub(1),
+        };
+        for a in &args[fixed..] {
+            total += self.score_param(env, &elem_ty, a)?;
+        }
+        Some(total)
+    }
+
+    /// 单个形参与实参的匹配度：越具体分数越高，0 以下视为不可用（用 None 表示）。
+    fn score_param(&self, env: &mut JNIEnv, ty: &TypeRef, v: &Value) -> Option<i32> {
+        if ty.dims > 0 {
+            return match v {
+                Value::Null => Some(1),
+                Value::Array(_) => Some(8),
+                Value::Obj(_) => {
+                    if java::is_instance(env, v, &ty.raw) {
+                        Some(6)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+        }
+        let simple = raw_simple(&ty.raw);
+        match v {
+            Value::Null => {
+                if is_primitive_type(simple) {
+                    None
+                } else {
+                    Some(1)
+                }
+            }
+            Value::Bool(_) => match simple {
+                "boolean" | "Boolean" => Some(8),
+                "Object" => Some(1),
+                _ => None,
+            },
+            Value::Int(_) => match simple {
+                "int" | "Integer" => Some(8),
+                "long" | "Long" => Some(7),
+                "short" | "Short" | "byte" | "Byte" => Some(6),
+                "float" | "Float" | "double" | "Double" | "Number" => Some(4),
+                "Comparable" | "Serializable" => Some(2),
+                "Object" => Some(1),
+                _ => None,
+            },
+            Value::Float(_) => match simple {
+                "double" | "Double" => Some(8),
+                "float" | "Float" => Some(7),
+                "Number" => Some(3),
+                "Object" => Some(1),
+                _ => None,
+            },
+            Value::Char(_) => match simple {
+                "char" | "Character" => Some(8),
+                "int" | "Integer" => Some(6),
+                "long" | "Long" | "Object" => Some(2),
+                _ => None,
+            },
+            Value::Str(_) => match simple {
+                "String" => Some(8),
+                "CharSequence" => Some(6),
+                "Comparable" => Some(5),
+                "Serializable" => Some(4),
+                "Object" => Some(1),
+                _ => None,
+            },
+            Value::Array(_) => match simple {
+                "Object" => Some(1),
+                _ => None,
+            },
+            Value::ScriptObj(rc) => {
+                let cls = rc.borrow().class.clone();
+                if raw_simple(&cls) == simple {
+                    Some(8)
+                } else if self.script_is_a(&cls, &ty.raw) {
+                    Some(6)
+                } else if simple == "Object" {
+                    Some(1)
+                } else {
+                    None
+                }
+            }
+            Value::ClassRef(_) => match simple {
+                "Class" => Some(8),
+                "Object" => Some(1),
+                _ => None,
+            },
+            // 脚本 lambda 与 Java 函数式接口的适配交给 Java 侧，这里只做兜底排序。
+            Value::Lambda(_) | Value::MethodRef(_, _) => match simple {
+                "Object" => Some(1),
+                _ => Some(2),
+            },
+            Value::Obj(_) => {
+                if simple == "Object" {
+                    Some(1)
+                } else if java::is_instance(env, v, &ty.raw) {
+                    Some(8)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    /// 顶层函数重载：按形参签名登记，同签名覆盖，异签名并存。
+    fn define_func(&mut self, f: &FuncDef) {
+        let r = Rc::new(f.clone());
+        let list = self.funcs.entry(f.name.clone()).or_default();
+        if let Some(slot) = list.iter_mut().find(|x| same_signature(x, f)) {
+            *slot = r;
+        } else {
+            list.push(r);
+        }
+    }
+
+    fn find_func(&self, env: &mut JNIEnv, name: &str, args: &[Value]) -> Option<Rc<FuncDef>> {
+        let list = self.funcs.get(name)?;
+        if list.len() == 1 {
+            return Some(list[0].clone());
+        }
+        let mut best: Option<(i32, &Rc<FuncDef>)> = None;
+        let mut arity_fallback: Option<&Rc<FuncDef>> = None;
+        for f in list {
+            if arity_fallback.is_none() && arity_ok(f.params.len(), f.varargs, args.len()) {
+                arity_fallback = Some(f);
+            }
+            if let Some(s) = self.score_call(env, &f.params, f.varargs, args) {
+                if best.as_ref().map_or(true, |(b, _)| s > *b) {
+                    best = Some((s, f));
+                }
+            }
+        }
+        best.map(|(_, f)| f.clone())
+            .or_else(|| arity_fallback.cloned())
     }
 
     fn script_is_a(&self, class: &str, target: &str) -> bool {
@@ -956,7 +1294,7 @@ impl Session {
         this: &Value,
         args: &[Value],
     ) -> Result<(), String> {
-        if let Some((owner, m)) = self.find_ctor(class, args) {
+        if let Some((owner, m)) = self.find_ctor(env, class, args) {
             return self.exec_ctor(env, &owner, this, &m, args);
         }
         if !args.is_empty() {
@@ -1002,6 +1340,7 @@ impl Session {
         self.enter()?;
         let mut scope = ScopeMap::default();
         bind_params(&mut scope, &m.params, m.varargs, args);
+        self.scope_floors.push(self.scopes.len());
         self.scopes.push(scope);
         self.this_stack.push(this.clone());
         self.class_stack.push(owner.to_string());
@@ -1009,6 +1348,7 @@ impl Session {
         self.class_stack.pop();
         self.this_stack.pop();
         self.scopes.pop();
+        self.scope_floors.pop();
         self.leave();
         match r? {
             Flow::Normal | Flow::Return(_) => Ok(()),
@@ -1027,7 +1367,7 @@ impl Session {
             match callee.as_ref() {
                 Expr::This => {
                     let vals = self.eval_args(env, args)?;
-                    match self.find_ctor(owner, &vals) {
+                    match self.find_ctor(env, owner, &vals) {
                         Some((o, m)) => self.exec_ctor(env, &o, this, &m, &vals)?,
                         None => {
                             if vals.is_empty() {
@@ -1046,7 +1386,7 @@ impl Session {
                         .get(owner)
                         .and_then(|i| i.def.super_name.clone());
                     if let Some(sup) = sup {
-                        match self.find_ctor(&sup, &vals) {
+                        match self.find_ctor(env, &sup, &vals) {
                             Some((o, m)) => self.exec_ctor(env, &o, this, &m, &vals)?,
                             None => {
                                 if vals.is_empty() {
@@ -1094,6 +1434,7 @@ impl Session {
         self.enter()?;
         let mut scope = ScopeMap::default();
         bind_params(&mut scope, &m.params, m.varargs, args);
+        self.scope_floors.push(self.scopes.len());
         self.scopes.push(scope);
         self.this_stack.push(this.clone());
         self.class_stack.push(owner.to_string());
@@ -1101,6 +1442,7 @@ impl Session {
         self.class_stack.pop();
         self.this_stack.pop();
         self.scopes.pop();
+        self.scope_floors.pop();
         self.leave();
         match r? {
             Flow::Return(v) => Ok(v),
@@ -1166,7 +1508,7 @@ impl Session {
             let b = inst.borrow();
             (b.class.clone(), b.fields.get("__name").cloned())
         };
-        if let Some((owner, m)) = self.find_method_owner(&class, "toString") {
+        if let Some((owner, m)) = self.find_method_owner(env, &class, "toString", &[]) {
             if m.params.is_empty() {
                 let this = Value::ScriptObj(inst.clone());
                 if let Ok(v) = self.exec_method(env, &owner, &this, &m, &[]) {
@@ -1265,7 +1607,7 @@ impl Session {
             None => return Ok(None),
         };
         let class = key.as_str();
-        if let Some((owner, m)) = self.find_static_method(class, method) {
+        if let Some((owner, m)) = self.find_static_method(env, class, method, vals) {
             let v = self.exec_static_method(env, &owner, &m, vals)?;
             return Ok(Some(v));
         }
@@ -1379,6 +1721,18 @@ impl Session {
         self.call_method_ref(env, &target, &name, vals)
     }
 
+    /// 供 JNI 回调：按注册 id 调用脚本实例方法（接口代理使用）。
+    pub fn call_script_obj_by_id(
+        &mut self,
+        env: &mut JNIEnv,
+        id: i64,
+        name: &str,
+        vals: &[Value],
+    ) -> Result<Value, String> {
+        let v = java::script_obj_by_id(id).ok_or_else(|| "脚本对象已失效".to_string())?;
+        self.invoke_value_method(env, &v, name, vals)
+    }
+
     /// 调用一个方法引用。
     ///
     /// 目标为 `ClassRef` 时可能是静态方法（`Integer::parseInt`），
@@ -1392,6 +1746,10 @@ impl Session {
     ) -> Result<Value, String> {
         if let Value::ClassRef(c) = target {
             let c = c.clone();
+            // 构造器引用：`ArrayList::new`。
+            if name == "new" {
+                return self.create_instance(env, &c, vals);
+            }
             if let Some(v) = self.call_static_script(env, &c, name, vals)? {
                 return Ok(v);
             }
@@ -1404,6 +1762,14 @@ impl Session {
                 return self.invoke_value_method(env, first, name, rest);
             }
             return java::call_static(env, &full, name, vals);
+        }
+        // Java 类的 `.class` 求值为真实 Class 对象，构造器引用需要先取类名。
+        if name == "new" {
+            if let Value::Obj(_) = target {
+                if let Value::Str(c) = self.invoke_value_method(env, target, "getName", &[])? {
+                    return self.create_instance(env, &c, vals);
+                }
+            }
         }
         self.invoke_value_method(env, target, name, vals)
     }
@@ -1549,7 +1915,7 @@ impl Session {
             }
             Stmt::Switch { subject, sections } => self.exec_switch(env, subject, sections, None),
             Stmt::Func(f) => {
-                self.funcs.insert(f.name.clone(), Rc::new(f.clone()));
+                self.define_func(f);
                 Ok(Flow::Normal)
             }
             Stmt::Import { name, is_static } => {
@@ -1714,6 +2080,7 @@ impl Session {
             Value::Null => {
                 return Err("java.lang.NullPointerException: 不能遍历 null".to_string());
             }
+            Value::ScriptObj(_) => self.iterate_script(env, &it)?,
             other => java::iterate(env, other)?,
         };
         for item in items {
@@ -1729,6 +2096,20 @@ impl Session {
             }
         }
         Ok(Flow::Normal)
+    }
+
+    /// 遍历脚本对象：要求脚本类实现 Iterable（iterator/hasNext/next）。
+    fn iterate_script(&mut self, env: &mut JNIEnv, v: &Value) -> Result<Vec<Value>, String> {
+        let it = self.invoke_value_method(env, v, "iterator", &[])?;
+        let mut out = Vec::new();
+        loop {
+            let more = self.invoke_value_method(env, &it, "hasNext", &[])?;
+            if !matches!(more, Value::Bool(true)) {
+                break;
+            }
+            out.push(self.invoke_value_method(env, &it, "next", &[])?);
+        }
+        Ok(out)
     }
 
     fn exec_try(
@@ -2059,7 +2440,14 @@ impl Session {
     // ------------------------------------------------------------ 变量
 
     fn lookup_opt(&self, name: &str) -> Option<Value> {
-        for scope in self.scopes.iter().rev() {
+        let floor = self
+            .scope_floors
+            .last()
+            .copied()
+            .unwrap_or(0)
+            .min(self.scopes.len());
+        // 当前函数帧内的局部变量（参数、局部声明）优先。
+        for scope in self.scopes[floor..].iter().rev() {
             if let Some(v) = scope.get(name) {
                 return Some(v.clone());
             }
@@ -2080,6 +2468,13 @@ impl Session {
                     Some(Value::ScriptObj(o)) => Some(o.clone()),
                     _ => None,
                 };
+            }
+        }
+        // 实例字段优先于外层脚本作用域里的同名变量（Java 语义），
+        // 否则方法里 `x = v` 会写到全局变量而字段始终是 null。
+        for scope in self.scopes[..floor].iter().rev() {
+            if let Some(v) = scope.get(name) {
+                return Some(v.clone());
             }
         }
         for cls in self.class_stack.iter().rev() {
@@ -2157,6 +2552,21 @@ impl Session {
             out.push(self.eval(env, a)?);
         }
         Ok(out)
+    }
+
+    /// 同一次方法调用中实参只求值一次：调用方在多个查找分支间复用时缓存结果。
+    fn args_cached(
+        &mut self,
+        env: &mut JNIEnv,
+        cache: &mut Option<Vec<Value>>,
+        args: &[Expr],
+    ) -> Result<Vec<Value>, String> {
+        if let Some(v) = cache.as_ref() {
+            return Ok(v.clone());
+        }
+        let v = self.eval_args(env, args)?;
+        *cache = Some(v.clone());
+        Ok(v)
     }
 
     fn eval(&mut self, env: &mut JNIEnv, e: &Expr) -> Result<Value, String> {
@@ -2505,6 +2915,15 @@ impl Session {
         }
         match v {
             Value::Null => false,
+            Value::ScriptObj(rc) => {
+                // 脚本类可以通过 implements 声明 Java 接口，需沿继承链接口判断。
+                let cls = rc.borrow().class.clone();
+                if self.script_is_a(&cls, ty) {
+                    return true;
+                }
+                let full = self.resolve_class_name(env, ty);
+                self.script_is_a(&cls, &full)
+            }
             Value::Obj(_) => {
                 let full = self.resolve_class_name(env, ty);
                 java::is_instance(env, v, &full)
@@ -2691,13 +3110,17 @@ impl Session {
             Some(Value::ScriptObj(rc)) => Some(rc.clone()),
             _ => None,
         };
+        // 同一次调用中实参只求值一次：重载选择失败时要继续尝试后续分支。
+        let mut cache: Option<Vec<Value>> = None;
         if let Some(rc) = this_rc.clone() {
             let class = rc.borrow().class.clone();
-            if let Some((owner, m)) = self.find_method_owner(&class, name) {
-                if !m.is_static {
-                    let vals = self.eval_args(env, args)?;
-                    let this = Value::ScriptObj(rc);
-                    return self.exec_method(env, &owner, &this, &m, &vals);
+            if self.has_instance_method(&class, name) {
+                let vals = self.args_cached(env, &mut cache, args)?;
+                if let Some((owner, m)) = self.find_method_owner(env, &class, name, &vals) {
+                    if !m.is_static {
+                        let this = Value::ScriptObj(rc);
+                        return self.exec_method(env, &owner, &this, &m, &vals);
+                    }
                 }
             }
         }
@@ -2708,7 +3131,7 @@ impl Session {
             let builtin = matches!(name, "toString" | "equals" | "hashCode" | "getClass")
                 || (is_enum && matches!(name, "name" | "ordinal" | "compareTo"));
             if builtin {
-                let vals = self.eval_args(env, args)?;
+                let vals = self.args_cached(env, &mut cache, args)?;
                 return self.invoke_value_method(env, &Value::ScriptObj(rc), name, &vals);
             }
         }
@@ -2716,16 +3139,20 @@ impl Session {
         let chain = self.class_stack.clone();
         for cls in chain.iter().rev() {
             for c in enclosing_classes(cls) {
-                if let Some((owner, m)) = self.find_static_method(&c, name) {
-                    let vals = self.eval_args(env, args)?;
-                    return self.exec_static_method(env, &owner, &m, &vals);
+                if self.has_static_method(&c, name) {
+                    let vals = self.args_cached(env, &mut cache, args)?;
+                    if let Some((owner, m)) = self.find_static_method(env, &c, name, &vals) {
+                        return self.exec_static_method(env, &owner, &m, &vals);
+                    }
                 }
             }
         }
         // 4) 顶层函数
-        if let Some(f) = self.funcs.get(name).cloned() {
-            let vals = self.eval_args(env, args)?;
-            return self.exec_func(env, &f, &vals);
+        if self.funcs.contains_key(name) {
+            let vals = self.args_cached(env, &mut cache, args)?;
+            if let Some(f) = self.find_func(env, name, &vals) {
+                return self.exec_func(env, &f, &vals);
+            }
         }
         // 5) 内建
         match name {
@@ -2781,8 +3208,8 @@ impl Session {
             .get(&class)
             .and_then(|i| i.def.super_name.clone());
         if let Some(sup) = sup {
-            if let Some((owner, m)) = self.find_method_owner(&sup, name) {
-                let vals = self.eval_args(env, args)?;
+            let vals = self.eval_args(env, args)?;
+            if let Some((owner, m)) = self.find_method_owner(env, &sup, name, &vals) {
                 return self.exec_method(env, &owner, &this, &m, &vals);
             }
         }
@@ -2801,9 +3228,8 @@ impl Session {
             Some(v) => v.clone(),
             None => return Err("super 只能在实例成员中使用".to_string()),
         };
-        let mut visited = Vec::new();
-        if let Some((owner, m)) = self.find_instance_method(iface, name, &mut visited) {
-            let vals = self.eval_args(env, args)?;
+        let vals = self.eval_args(env, args)?;
+        if let Some((owner, m)) = self.find_method_owner(env, iface, name, &vals) {
             return self.exec_method(env, &owner, &this, &m, &vals);
         }
         Err(format!("{iface} 没有方法 {name}"))
@@ -2832,7 +3258,7 @@ impl Session {
             Value::ScriptObj(rc) => {
                 let rc = rc.clone();
                 let class = rc.borrow().class.clone();
-                if let Some((owner, m)) = self.find_method_owner(&class, name) {
+                if let Some((owner, m)) = self.find_method_owner(env, &class, name, vals) {
                     if !m.is_static {
                         let this = Value::ScriptObj(rc.clone());
                         return self.exec_method(env, &owner, &this, &m, vals);
@@ -2957,7 +3383,7 @@ impl Session {
                             match &target {
                                 // 静态方法：`m.invoke(null, ...)`
                                 Value::Null => {
-                                    if let Some((o, m)) = self.find_static_method(&owner, &mname) {
+                                    if let Some((o, m)) = self.find_static_method(env, &owner, &mname, &rest) {
                                         return self.exec_static_method(env, &o, &m, &rest);
                                     }
                                     Err(format!(
@@ -2966,7 +3392,7 @@ impl Session {
                                 }
                                 Value::ScriptObj(rc) => {
                                     let class = rc.borrow().class.clone();
-                                    if let Some((o, m)) = self.find_method_owner(&class, &mname) {
+                                    if let Some((o, m)) = self.find_method_owner(env, &class, &mname, &rest) {
                                         return self.exec_method(env, &o, &target, &m, &rest);
                                     }
                                     Err(format!("{class} 没有方法 {mname}"))
@@ -2977,6 +3403,23 @@ impl Session {
                                 )),
                             }
                         }
+                        "getParameterTypes" => {
+                            let names = self.method_param_types(env, &owner, &mname);
+                            return Ok(Value::Array(Rc::new(RefCell::new(
+                                names.into_iter().map(Value::ClassRef).collect(),
+                            ))));
+                        }
+                        "getReturnType" => {
+                            return Ok(match self.method_return_type(env, &owner, &mname) {
+                                Some(t) => Value::ClassRef(t),
+                                None => Value::Null,
+                            });
+                        }
+                        "getModifiers" => {
+                            let m = self.method_modifiers(env, &owner, &mname);
+                            return Ok(Value::Int(m as i64));
+                        }
+                        "isVarArgs" => return Ok(Value::Bool(self.method_is_varargs(&owner, &mname))),
                         _ => Err(format!("Method 没有方法 {name}")),
                     };
                 }
@@ -3028,6 +3471,24 @@ impl Session {
                         _ => Err(format!("Field 没有方法 {name}")),
                     };
                 }
+                // getDeclaredConstructor / `Class::new` 返回的构造器占位符：@ctor:类名
+                if let Some(owner) = c.strip_prefix("@ctor:") {
+                    let owner = owner.to_string();
+                    return match name {
+                        "newInstance" => self.create_instance(env, &owner, vals),
+                        "getDeclaringClass" => Ok(Value::ClassRef(owner)),
+                        "getParameterTypes" => {
+                            Ok(Value::Array(Rc::new(RefCell::new(Vec::new()))))
+                        }
+                        "toString" => Ok(Value::Str(format!("{owner}()"))),
+                        "hashCode" => Ok(Value::Int(owner.len() as i64 * 31)),
+                        "equals" => Ok(Value::Bool(match vals.first() {
+                            Some(Value::ClassRef(o)) => *o == c,
+                            _ => false,
+                        })),
+                        _ => Err(format!("Constructor 没有方法 {name}")),
+                    };
+                }
                 match name {
                     "getSimpleName" => {
                         let simple = c.rsplit(['.', '$']).next().unwrap_or(&c).to_string();
@@ -3054,8 +3515,8 @@ impl Session {
                             _ => return Err("方法名必须是字符串".to_string()),
                         };
                         let known = if self.classes.contains_key(&c) {
-                            self.find_method_owner(&c, &mname).is_some()
-                                || self.find_static_method(&c, &mname).is_some()
+                            self.has_instance_method(&c, &mname)
+                                || self.has_static_method(&c, &mname)
                         } else {
                             let full = self.resolve_class_name(env, &c);
                             java::has_method(env, &full, &mname)
@@ -3106,6 +3567,97 @@ impl Session {
                         }
                         return Ok(Value::ClassRef(format!("@field:{c}:{fname}")));
                     }
+                    "isInstance" => {
+                        let arg = vals.first().cloned().unwrap_or(Value::Null);
+                        return Ok(Value::Bool(self.instance_of(env, &arg, &c)));
+                    }
+                    "isAssignableFrom" => {
+                        let src = match vals.first() {
+                            Some(Value::ClassRef(s)) => s.clone(),
+                            _ => return Ok(Value::Bool(false)),
+                        };
+                        if self.classes.contains_key(&c) || self.classes.contains_key(&src) {
+                            return Ok(Value::Bool(self.script_is_a(&src, &c)));
+                        }
+                        let from = self.resolve_class_name(env, &src);
+                        let to = self.resolve_class_name(env, &c);
+                        return Ok(Value::Bool(
+                            java::is_assignable(env, &from, &to).unwrap_or(from == to),
+                        ));
+                    }
+                    "getSuperclass" => {
+                        if let Some(info) = self.classes.get(&c) {
+                            return Ok(match &info.def.super_name {
+                                Some(s) => Value::ClassRef(s.clone()),
+                                None => {
+                                    if info.def.kind == ClassKind::Class {
+                                        Value::ClassRef("java.lang.Object".to_string())
+                                    } else {
+                                        Value::Null
+                                    }
+                                }
+                            });
+                        }
+                        let full = self.resolve_class_name(env, &c);
+                        return Ok(match java::class_meta(env, &full) {
+                            Some(meta) if meta.len() > 1 && !meta[1].is_empty() => {
+                                Value::ClassRef(meta[1].clone())
+                            }
+                            _ => Value::Null,
+                        });
+                    }
+                    "getInterfaces" => {
+                        let script = self.classes.get(&c).map(|info| {
+                            info.def
+                                .interfaces
+                                .iter()
+                                .map(|i| Value::ClassRef(i.clone()))
+                                .collect::<Vec<_>>()
+                        });
+                        let list = match script {
+                            Some(v) => v,
+                            None => {
+                                let full = self.resolve_class_name(env, &c);
+                                java::class_meta(env, &full)
+                                    .map(|m| m.into_iter().skip(2).map(Value::ClassRef).collect())
+                                    .unwrap_or_default()
+                            }
+                        };
+                        return Ok(Value::Array(Rc::new(RefCell::new(list))));
+                    }
+                    "getModifiers" => {
+                        let script = self.classes.get(&c).map(|info| {
+                            let mut m = 0x1; // PUBLIC
+                            if info.def.kind == ClassKind::Interface {
+                                m |= 0x200;
+                            } else if info.def.kind == ClassKind::Enum {
+                                m |= 0x4000;
+                            }
+                            m
+                        });
+                        if let Some(v) = script {
+                            return Ok(Value::Int(v));
+                        }
+                        let full = self.resolve_class_name(env, &c);
+                        return Ok(Value::Int(
+                            java::class_meta(env, &full)
+                                .and_then(|m| m.first().and_then(|s| s.parse::<i64>().ok()))
+                                .unwrap_or(1),
+                        ));
+                    }
+                    "cast" => {
+                        let arg = vals.first().cloned().unwrap_or(Value::Null);
+                        if self.instance_of(env, &arg, &c) {
+                            return Ok(arg);
+                        }
+                        return Err(format!(
+                            "java.lang.ClassCastException: 无法转换为 {c}"
+                        ));
+                    }
+                    "newInstance" => return self.create_instance(env, &c, vals),
+                    "getDeclaredConstructor" | "getConstructor" => {
+                        return Ok(Value::ClassRef(format!("@ctor:{c}")));
+                    }
                     _ => {}
                 }
                 if let Some(v) = self.call_static_script(env, &c, name, vals)? {
@@ -3143,7 +3695,14 @@ impl Session {
     ) -> Result<(), String> {
         match target {
             Expr::Var(name) => {
-                for scope in self.scopes.iter_mut().rev() {
+                let floor = self
+                    .scope_floors
+                    .last()
+                    .copied()
+                    .unwrap_or(0)
+                    .min(self.scopes.len());
+                // 当前函数帧内的局部变量优先。
+                for scope in self.scopes[floor..].iter_mut().rev() {
                     if let Some(slot) = scope.get_mut(name) {
                         *slot = val;
                         return Ok(());
@@ -3157,6 +3716,13 @@ impl Session {
                     let mut b = rc.borrow_mut();
                     if b.fields.contains_key(name) {
                         b.fields.insert(name.clone(), val);
+                        return Ok(());
+                    }
+                }
+                // 实例字段之后才考虑外层脚本变量（Java 语义：字段遮蔽全局）。
+                for scope in self.scopes[..floor].iter_mut().rev() {
+                    if let Some(slot) = scope.get_mut(name) {
+                        *slot = val;
                         return Ok(());
                     }
                 }

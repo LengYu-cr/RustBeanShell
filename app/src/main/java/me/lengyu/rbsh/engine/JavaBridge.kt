@@ -39,6 +39,8 @@ internal object JavaBridge {
     private const val TAG_CHAR = 8
     private const val TAG_SCRIPT = 9
     private const val TAG_OTHER = 10
+    private const val TAG_BYTE = 11
+    private const val TAG_SHORT = 12
 
     @JvmStatic
     fun newInstance(className: String, args: Array<Any?>): Any {
@@ -162,6 +164,8 @@ internal object JavaBridge {
             is String -> TAG_STRING
             is Int -> TAG_INT
             is Long -> TAG_LONG
+            is Byte -> TAG_BYTE
+            is Short -> TAG_SHORT
             is Double -> TAG_DOUBLE
             is Float -> TAG_FLOAT
             is Boolean -> TAG_BOOLEAN
@@ -183,7 +187,43 @@ internal object JavaBridge {
 
     /** Rust 侧脚本实例的标记对象工厂。 */
     @JvmStatic
-    fun scriptHandle(id: Long): Any = ScriptHandle(id)
+    fun scriptHandle(session: Long, id: Long): Any = ScriptHandle(session, id)
+
+    /** 脚本对象按 id 生成的接口代理缓存：同一对象每次传入都应是同一个代理。 */
+    private val scriptProxies = HashMap<Long, HashMap<Class<*>, Any>>()
+    private var proxySession = 0L
+
+    /** 把脚本对象包装成指定 Java 接口的代理。 */
+    @JvmStatic
+    fun scriptProxy(session: Long, id: Long, className: String): Any {
+        // 会话切换后旧 id 可能被复用，缓存必须整体失效。
+        if (session != proxySession) {
+            scriptProxies.clear()
+            proxySession = session
+        }
+        val type = resolveClass(className) ?: throw IllegalArgumentException("找不到类: $className")
+        val perClass = scriptProxies.getOrPut(id) { HashMap() }
+        perClass[type]?.let { return it }
+        val loader = type.classLoader ?: JavaBridge::class.java.classLoader
+        val proxy = java.lang.reflect.Proxy.newProxyInstance(loader, arrayOf(type)) { p, method, args ->
+            when (method.name) {
+                "equals" -> when (val o = args?.getOrNull(0)) {
+                    null -> false
+                    p -> true
+                    is ScriptHandle -> o.id == id
+                    else -> NativeBsh.nativeScriptCall(
+                        session, id, "equals", arrayOf(o)
+                    ) as? Boolean ?: false
+                }
+                else -> coerce(
+                    NativeBsh.nativeScriptCall(session, id, method.name, args ?: emptyArray()),
+                    method.returnType
+                )
+            }
+        }
+        perClass[type] = proxy
+        return proxy
+    }
 
     /** 某个类是否存在匹配实参的静态方法。 */
     @JvmStatic
@@ -208,6 +248,32 @@ internal object JavaBridge {
     @JvmStatic
     fun classObject(className: String): Any =
         resolveClass(className) ?: throw IllegalArgumentException("找不到类: $className")
+
+    /** 类元数据：[修饰符, 父类全名(无则空串), 接口全名...]。 */
+    @JvmStatic
+    fun classMeta(className: String): Array<String>? {
+        val cls = resolveClass(className) ?: return null
+        val out = ArrayList<String>()
+        out.add(cls.modifiers.toString())
+        out.add(cls.superclass?.name ?: "")
+        for (i in cls.interfaces) out.add(i.name)
+        return out.toTypedArray()
+    }
+
+    /** 方法元数据：[修饰符, 返回类型, 形参类型...]。 */
+    @JvmStatic
+    fun methodMeta(className: String, methodName: String): Array<String>? {
+        val cls = resolveClass(className) ?: return null
+        val m = collectMethods(cls).firstOrNull { it.name == methodName } ?: return null
+        val out = ArrayList<String>()
+        out.add(m.modifiers.toString())
+        out.add(typeName(m.returnType))
+        for (p in m.parameterTypes) out.add(typeName(p))
+        return out.toTypedArray()
+    }
+
+    private fun typeName(t: Class<*>): String =
+        if (t.isArray) typeName(t.componentType!!) + "[]" else t.name
 
     /** 用脚本方法闭包生成某个 Java 接口的代理对象。 */
     @JvmStatic
@@ -474,6 +540,13 @@ internal object JavaBridge {
         var total = 0
         for (i in 0 until fixed) total += scoreArgType(types[i], args[i])
         val comp = types[fixed].componentType ?: return Int.MIN_VALUE
+        // 整个数组作为可变参数传入（String.join("-", new String[]{...})）时优先命中。
+        if (args.size == types.size && args[fixed].isNotEmpty()) {
+            val last = resolveType(args[fixed])
+            if (last != null && types[fixed].isAssignableFrom(box(last))) {
+                return total + 6
+            }
+        }
         for (i in fixed until args.size) total += scoreArgType(comp, args[i])
         return total - 1
     }
@@ -532,8 +605,12 @@ internal object JavaBridge {
         }
         // 热循环里几乎总是命中同一个重载（如 `StringBuilder.append` 有 11 个候选）：
         // 先只验证上次选中的那个，匹配就直接返回，避免每次都把所有候选打分一遍。
+        // 含数组形参时不走快路径：脚本数组对 int[]/double[]/byte[] 都算"可转换"，
+        // 缓存 sort(int[]) 后会把 double[] 也交给它（2.5 被截断成 2）。
         cached.last?.let { c ->
-            if (scoreArgs(c.types, c.varargs, args) >= 0) return c.method
+            if (c.types.none { it.isArray } && scoreArgs(c.types, c.varargs, args) >= 0) {
+                return c.method
+            }
         }
         var best: Candidate? = null
         var bestScore = -1
@@ -650,6 +727,24 @@ internal object JavaBridge {
         if (args.size == types.size && types[fixed].isInstance(args[fixed])) {
             return total + 2
         }
+        // 脚本数组整体作为可变参数传入（如 String.join("-", parts)）：
+        // 按元素逐项打分，与 prepareArgs 的摊开逻辑保持一致。
+        if (args.size == types.size) {
+            val last = args[fixed]
+            if (last is Array<*>) {
+                var spread = total
+                var ok = true
+                for (v in last) {
+                    val s = scoreOne(comp, v)
+                    if (s < 0) {
+                        ok = false
+                        break
+                    }
+                    spread += s
+                }
+                if (ok) return spread
+            }
+        }
         for (i in fixed until args.size) {
             val s = scoreOne(comp, args[i])
             if (s < 0) return -1
@@ -668,13 +763,34 @@ internal object JavaBridge {
                 else -> -1
             }
         }
+        // 脚本对象：接口形参交给 coerce 包成动态代理
+        if (arg is ScriptHandle) {
+            return when {
+                type.isInterface -> 3
+                type == Any::class.java -> 1
+                else -> -1
+            }
+        }
         if (type.isArray) {
             if (arg !is Array<*>) return -1
             val comp = type.componentType ?: return -1
+            // 组件类型与元素精确对应时给更高分，否则 byte[]/int[]/Object[] 会全部并列，
+            // 重载解析可能随意选中 byte[]（如 Arrays.sort(int[]) 被误选成 sort(byte[])）。
+            var exact = arg.isNotEmpty()
             for (e in arg) {
-                if (e != null && scoreOne(comp, e) < 0) return -1
+                if (e == null) {
+                    exact = false
+                    continue
+                }
+                if (scoreOne(comp, e) < 0) return -1
+                val precise = if (comp.isPrimitive) {
+                    box(comp).isInstance(e)
+                } else {
+                    comp != Any::class.java && comp.isInstance(e)
+                }
+                if (!precise) exact = false
             }
-            return 3
+            return if (exact) 6 else 3
         }
         val boxed = box(type)
         if (boxed.isInstance(arg)) {
@@ -713,6 +829,14 @@ internal object JavaBridge {
         if (value is LambdaHandle) {
             return if (type.isInterface && !type.isInstance(value)) {
                 proxyLambda(value, type)
+            } else {
+                value
+            }
+        }
+        // 脚本对象 → 接口代理
+        if (value is ScriptHandle) {
+            return if (type.isInterface && !type.isInstance(value)) {
+                scriptProxy(value.session, value.id, type.name)
             } else {
                 value
             }

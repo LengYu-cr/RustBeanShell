@@ -145,6 +145,8 @@ const SIG_HAS_METHOD: &str = "(Ljava/lang/String;Ljava/lang/String;)Z";
 const SIG_IS_INTERFACE: &str = "(Ljava/lang/String;)Z";
 const SIG_MAKE_PROXY: &str = "(JJLjava/lang/String;)Ljava/lang/Object;";
 const SIG_TYPE_TAG: &str = "(Ljava/lang/Object;)I";
+const SIG_CLASS_META: &str = "(Ljava/lang/String;)[Ljava/lang/String;";
+const SIG_METHOD_META: &str = "(Ljava/lang/String;Ljava/lang/String;)[Ljava/lang/String;";
 
 /// 把 GlobalRef 转成当前栈帧可用的 JObject。
 fn global_obj<'local>(g: &GlobalRef) -> JObject<'local> {
@@ -397,6 +399,8 @@ fn object_kind(env: &mut JNIEnv, obj: &JObject) -> Kind {
         Ok(2) => Kind::Str,
         Ok(3) => Kind::Int,
         Ok(4) => Kind::Long,
+        // Byte / Short 也按整数处理（intValue 对两者都可用）
+        Ok(11) | Ok(12) => Kind::Int,
         Ok(5) => Kind::Double,
         Ok(6) => Kind::Float,
         Ok(7) => Kind::Bool,
@@ -427,8 +431,8 @@ fn script_handle<'local>(env: &mut JNIEnv<'local>, id: i64) -> Result<JObject<'l
     call_bridge(
         env,
         "scriptHandle",
-        "(J)Ljava/lang/Object;",
-        &[JValue::Long(id)],
+        "(JJ)Ljava/lang/Object;",
+        &[JValue::Long(current_session()), JValue::Long(id)],
         "创建脚本对象句柄",
     )
 }
@@ -974,6 +978,41 @@ fn is_interface_inner(env: &mut JNIEnv, class: &str) -> Result<bool, String> {
     let r = env.call_static_method(cls, "isInterface", SIG_IS_INTERFACE, &[JValue::Object(&s)]);
     let _ = take_exception_quiet(env, "isInterface");
     Ok(matches!(r, Ok(JValueOwned::Bool(b)) if b != 0))
+}
+
+/// 取 Java 类元数据：[修饰符, 父类全名(无则空串), 接口全名...]。
+pub fn class_meta(env: &mut JNIEnv, class: &str) -> Option<Vec<String>> {
+    scoped(env, 8, |env| class_meta_inner(env, class)).ok()
+}
+
+fn class_meta_inner(env: &mut JNIEnv, class: &str) -> Result<Vec<String>, String> {
+    let s = new_string(env, class)?;
+    let ret = call_bridge(
+        env,
+        "classMeta",
+        SIG_CLASS_META,
+        &[JValue::Object(&s)],
+        "获取类元数据",
+    )?;
+    read_string_array(env, ret)
+}
+
+/// 取 Java 方法元数据：[修饰符, 返回类型, 形参类型...]。
+pub fn method_meta(env: &mut JNIEnv, class: &str, method: &str) -> Option<Vec<String>> {
+    scoped(env, 8, |env| method_meta_inner(env, class, method)).ok()
+}
+
+fn method_meta_inner(env: &mut JNIEnv, class: &str, method: &str) -> Result<Vec<String>, String> {
+    let c = new_string(env, class)?;
+    let m = new_string(env, method)?;
+    let ret = call_bridge(
+        env,
+        "methodMeta",
+        SIG_METHOD_META,
+        &[JValue::Object(&c), JValue::Object(&m)],
+        "获取方法元数据",
+    )?;
+    read_string_array(env, ret)
 }
 
 /// 取一个 Java 类的 `Class` 对象。

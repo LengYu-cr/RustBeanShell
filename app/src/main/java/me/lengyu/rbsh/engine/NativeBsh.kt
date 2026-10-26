@@ -44,10 +44,44 @@ internal object NativeBsh {
         method: String,
         args: Array<Any?>?
     ): Any?
+
+    /** 脚本对象代理回调：按注册 id 调用脚本实例方法。 */
+    external fun nativeScriptCall(
+        handle: Long,
+        scriptId: Long,
+        method: String,
+        args: Array<Any?>?
+    ): Any?
 }
 
 /** Rust 侧脚本 lambda 在 Java 中的标记对象。 */
 internal class LambdaHandle(val session: Long, val id: Long)
 
-/** Rust 侧脚本实例对象在 Java 中的标记对象，回到解释器时还原为原实例。 */
-internal class ScriptHandle(val id: Long)
+/**
+ * Rust 侧脚本实例对象在 Java 中的标记对象，回到解释器时还原为原实例。
+ *
+ * Java 容器（List/Map/Set）会对元素调用 equals/hashCode/toString，
+ * 因此这里转交给脚本方法，避免「同一个脚本对象」在 Java 侧退化成引用比较。
+ */
+internal class ScriptHandle(val session: Long, val id: Long) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        return try {
+            NativeBsh.nativeScriptCall(session, id, "equals", arrayOf(other)) as? Boolean ?: false
+        } catch (t: Throwable) {
+            false
+        }
+    }
+
+    override fun hashCode(): Int = try {
+        NativeBsh.nativeScriptCall(session, id, "hashCode", emptyArray()) as? Int ?: id.hashCode()
+    } catch (t: Throwable) {
+        id.hashCode()
+    }
+
+    override fun toString(): String = try {
+        NativeBsh.nativeScriptCall(session, id, "toString", emptyArray()) as? String ?: "ScriptObj"
+    } catch (t: Throwable) {
+        "ScriptObj"
+    }
+}
