@@ -39,9 +39,54 @@ impl std::hash::Hasher for FastHasher {
     }
 }
 
-/// 作用域表：变量名 → 值。使用 FNV 哈希，且 BuildHasherDefault 为零大小类型，
-/// 建表时不需要初始化随机种子。
-type ScopeMap = HashMap<String, Value, std::hash::BuildHasherDefault<FastHasher>>;
+/// 一个局部作用域：变量名 → 值，外加显式声明过的变量类型。
+/// 类型表用于赋值时按声明类型收口，避免 `float f = 0; f = 1;` 之后退化成 int。
+/// 使用 FNV 哈希，且 BuildHasherDefault 为零大小类型，建表时不需要初始化随机种子。
+#[derive(Clone, Default)]
+pub struct Scope {
+    vars: HashMap<String, Value, std::hash::BuildHasherDefault<FastHasher>>,
+    tys: HashMap<String, TypeRef, std::hash::BuildHasherDefault<FastHasher>>,
+}
+
+impl Scope {
+    fn get(&self, name: &str) -> Option<&Value> {
+        self.vars.get(name)
+    }
+
+    /// 记录无类型的绑定（隐式声明、catch 变量、模式绑定等）。
+    fn insert(&mut self, name: String, v: Value) {
+        self.vars.insert(name, v);
+    }
+
+    /// 按声明类型收口后写入，并记住类型，供后续赋值复用。
+    fn insert_typed(&mut self, name: String, ty: &TypeRef, v: Value) {
+        // `var` 是推断类型，没有收口语义。
+        if raw_simple(&ty.raw) != "var" {
+            self.tys.insert(name.clone(), ty.clone());
+        }
+        self.vars.insert(name, coerce_decl(ty, v));
+    }
+
+    /// 按声明类型收口后赋值；变量不在本作用域时返回 false。
+    fn assign(&mut self, name: &str, v: Value) -> bool {
+        if !self.vars.contains_key(name) {
+            return false;
+        }
+        let v = match self.tys.get(name) {
+            Some(ty) => coerce_decl(&ty.clone(), v),
+            None => v,
+        };
+        self.vars.insert(name.to_string(), v);
+        true
+    }
+
+    /// 取出所有绑定（模式匹配后并入外层作用域时使用）。
+    fn into_vars(self) -> HashMap<String, Value, std::hash::BuildHasherDefault<FastHasher>> {
+        self.vars
+    }
+}
+
+type ScopeMap = Scope;
 
 pub struct ScriptInstance {
     pub class: String,
@@ -537,15 +582,27 @@ fn bind_params(scope: &mut ScopeMap, params: &[Param], varargs: bool, args: &[Va
         let fixed = params.len().saturating_sub(1);
         for (i, p) in params.iter().enumerate() {
             if i < fixed {
-                scope.insert(p.name.clone(), args.get(i).cloned().unwrap_or(Value::Null));
+                scope.insert_typed(
+                    p.name.clone(),
+                    &p.ty,
+                    args.get(i).cloned().unwrap_or(Value::Null),
+                );
             } else {
                 let rest: Vec<Value> = args.iter().skip(fixed).cloned().collect();
-                scope.insert(p.name.clone(), Value::Array(Rc::new(RefCell::new(rest))));
+                scope.insert_typed(
+                    p.name.clone(),
+                    &p.ty,
+                    Value::Array(Rc::new(RefCell::new(rest))),
+                );
             }
         }
     } else {
         for (i, p) in params.iter().enumerate() {
-            scope.insert(p.name.clone(), args.get(i).cloned().unwrap_or(Value::Null));
+            scope.insert_typed(
+                p.name.clone(),
+                &p.ty,
+                args.get(i).cloned().unwrap_or(Value::Null),
+            );
         }
     }
 }
@@ -793,6 +850,11 @@ impl Session {
     }
 
     fn set_static(&mut self, class: &str, name: &str, v: Value) -> bool {
+        let ty = self.static_field_type(class, name);
+        let v = match ty {
+            Some(t) => coerce_decl(&t, v),
+            None => v,
+        };
         let chain = self.class_chain(class);
         for c in chain.iter().rev() {
             if let Some(info) = self.classes.get_mut(c) {
@@ -803,6 +865,40 @@ impl Session {
             }
         }
         false
+    }
+
+    /// 静态字段的声明类型（沿继承链查找）。
+    fn static_field_type(&self, class: &str, name: &str) -> Option<TypeRef> {
+        for c in self.class_chain(class).iter().rev() {
+            if let Some(info) = self.classes.get(c) {
+                if let Some(f) = info
+                    .def
+                    .fields
+                    .iter()
+                    .find(|f| f.is_static && f.name == name)
+                {
+                    return Some(f.ty.clone());
+                }
+            }
+        }
+        None
+    }
+
+    /// 实例字段的声明类型（沿继承链查找）。
+    fn instance_field_type(&self, class: &str, name: &str) -> Option<TypeRef> {
+        for c in self.class_chain(class).iter().rev() {
+            if let Some(info) = self.classes.get(c) {
+                if let Some(f) = info
+                    .def
+                    .fields
+                    .iter()
+                    .find(|f| !f.is_static && f.name == name)
+                {
+                    return Some(f.ty.clone());
+                }
+            }
+        }
+        None
     }
 
     fn put_static(&mut self, class: &str, name: &str, v: Value) {
@@ -1989,6 +2085,13 @@ impl Session {
         }
     }
 
+    /// 声明一个带类型的局部变量：值按声明类型收口，类型记入作用域供后续赋值使用。
+    fn declare_last_typed(&mut self, name: &str, ty: &TypeRef, v: Value) {
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.insert_typed(name.to_string(), ty, v);
+        }
+    }
+
     fn exec_stmt(&mut self, env: &mut JNIEnv, stmt: &Stmt) -> Rt {
         match stmt {
             Stmt::Expr(e) => {
@@ -1999,10 +2102,10 @@ impl Session {
             Stmt::Decl(items) => {
                 for item in items {
                     let v = match &item.init {
-                        Some(e) => coerce_decl(&item.ty, self.eval(env, e)?),
+                        Some(e) => self.eval(env, e)?,
                         None => Value::Null,
                     };
-                    self.declare_last(&item.name, v);
+                    self.declare_last_typed(&item.name, &item.ty, v);
                 }
                 Ok(Flow::Normal)
             }
@@ -2256,11 +2359,10 @@ impl Session {
         };
         for item in items {
             self.scopes.push(ScopeMap::default());
-            let item = match ty {
-                Some(t) => coerce_decl(t, item),
-                None => item,
-            };
-            self.declare_last(name, item);
+            match ty {
+                Some(t) => self.declare_last_typed(name, t, item),
+                None => self.declare_last(name, item),
+            }
             let r = self.exec_stmt(env, body);
             self.scopes.pop();
             match classify(r?, label) {
@@ -2764,15 +2866,13 @@ impl Session {
             }
             Expr::Assign(target, value) => {
                 let v = self.eval(env, value)?;
-                self.assign(env, target, v.clone())?;
-                Ok(v)
+                self.assign(env, target, v)
             }
             Expr::OpAssign(op, target, value) => {
                 let cur = self.eval(env, target)?;
                 let rhs = self.eval(env, value)?;
                 let v = self.binary(env, *op, &cur, &rhs)?;
-                self.assign(env, target, v.clone())?;
-                Ok(v)
+                self.assign(env, target, v)
             }
             Expr::Binary(op, l, r) => {
                 match op {
@@ -2960,7 +3060,7 @@ impl Session {
                 let mut binds = ScopeMap::default();
                 let ok = self.match_pattern(env, &v, pattern, &mut binds)?;
                 if ok {
-                    for (name, val) in binds {
+                    for (name, val) in binds.into_vars() {
                         self.declare_last(&name, val);
                     }
                 }
@@ -2989,8 +3089,9 @@ impl Session {
                         return Err(format!("自增/自减的目标必须是数字，实际是 {}", type_name(other)))
                     }
                 };
-                self.assign(env, target, new.clone())?;
-                Ok(if *prefix { new } else { old })
+                // 赋值结果按声明类型收口后再作为表达式值（`k++` 返回旧值，`++k` 返回收口后的新值）。
+                let stored = self.assign(env, target, new)?;
+                Ok(if *prefix { stored } else { old })
             }
             Expr::This | Expr::Super => match self.this_stack.last() {
                 Some(v) => Ok(v.clone()),
@@ -3875,12 +3976,13 @@ impl Session {
         }
     }
 
+    /// 赋值：返回实际写入的值（按声明类型收口之后的），供赋值表达式使用。
     fn assign(
         &mut self,
         env: &mut JNIEnv,
         target: &Expr,
         val: Value,
-    ) -> Result<(), String> {
+    ) -> Result<Value, String> {
         match target {
             Expr::Var(name) => {
                 let floor = self
@@ -3891,9 +3993,8 @@ impl Session {
                     .min(self.scopes.len());
                 // 当前函数帧内的局部变量优先。
                 for scope in self.scopes[floor..].iter_mut().rev() {
-                    if let Some(slot) = scope.get_mut(name) {
-                        *slot = val;
-                        return Ok(());
+                    if scope.assign(name, val.clone()) {
+                        return Ok(scope.get(name).cloned().unwrap_or(val));
                     }
                 }
                 let this_rc = match self.this_stack.last() {
@@ -3901,29 +4002,37 @@ impl Session {
                     _ => None,
                 };
                 if let Some(rc) = this_rc {
-                    let mut b = rc.borrow_mut();
-                    if b.fields.contains_key(name) {
-                        b.fields.insert(name.clone(), val);
-                        return Ok(());
+                    let cls = rc.borrow().class.clone();
+                    let has = rc.borrow().fields.contains_key(name);
+                    if has {
+                        let v = match self.instance_field_type(&cls, name) {
+                            Some(t) => coerce_decl(&t, val),
+                            None => val,
+                        };
+                        rc.borrow_mut().fields.insert(name.clone(), v.clone());
+                        return Ok(v);
                     }
                 }
                 // 实例字段之后才考虑外层脚本变量（Java 语义：字段遮蔽全局）。
                 for scope in self.scopes[..floor].iter_mut().rev() {
-                    if let Some(slot) = scope.get_mut(name) {
-                        *slot = val;
-                        return Ok(());
+                    if scope.assign(name, val.clone()) {
+                        return Ok(scope.get(name).cloned().unwrap_or(val));
                     }
                 }
                 let chain = self.class_stack.clone();
                 for cls in chain.iter().rev() {
                     for c in enclosing_classes(cls) {
-                        if self.set_static(&c, name, val.clone()) {
-                            return Ok(());
+                        if let Some(t) = self.static_field_type(&c, name) {
+                            if self.set_static(&c, name, val.clone()) {
+                                return Ok(coerce_decl(&t, val));
+                            }
+                        } else if self.set_static(&c, name, val.clone()) {
+                            return Ok(val);
                         }
                     }
                 }
-                self.declare_last(name, val);
-                Ok(())
+                self.declare_last(name, val.clone());
+                Ok(val)
             }
             Expr::Index(obj, idx) => {
                 let base = self.eval(env, obj)?;
@@ -3939,8 +4048,8 @@ impl Session {
                                 items.len()
                             ));
                         }
-                        items[n as usize] = val;
-                        Ok(())
+                        items[n as usize] = val.clone();
+                        Ok(val)
                     }
                     other => Err(format!("{} 不支持下标赋值", type_name(other))),
                 }
@@ -3952,8 +4061,13 @@ impl Session {
                         _ => None,
                     };
                     if let Some(rc) = this_rc {
-                        rc.borrow_mut().fields.insert(name.clone(), val);
-                        return Ok(());
+                        let cls = rc.borrow().class.clone();
+                        let v = match self.instance_field_type(&cls, name) {
+                            Some(t) => coerce_decl(&t, val),
+                            None => val,
+                        };
+                        rc.borrow_mut().fields.insert(name.clone(), v.clone());
+                        return Ok(v);
                     }
                     return Err("super 只能在实例成员中赋值".to_string());
                 }
@@ -3965,14 +4079,14 @@ impl Session {
                     if self.lookup_opt(&cls).is_none() {
                         if let Some(key) = self.script_class_name(&cls) {
                             if !self.set_static(&key, name, val.clone()) {
-                                self.put_static(&key, name, val);
+                                self.put_static(&key, name, val.clone());
                             }
-                            return Ok(());
+                            return Ok(val);
                         }
                         let full = self.resolve_class_name(env, &cls);
                         if java::is_class(env, &full) {
                             java::set_static_field(env, &full, name, &val)?;
-                            return Ok(());
+                            return Ok(val);
                         }
                     }
                 }
@@ -3980,22 +4094,31 @@ impl Session {
                 match &base {
                     Value::ScriptObj(rc) => {
                         let rc = rc.clone();
-                        rc.borrow_mut().fields.insert(name.clone(), val);
-                        Ok(())
+                        let cls = rc.borrow().class.clone();
+                        let v = match self.instance_field_type(&cls, name) {
+                            Some(t) => coerce_decl(&t, val),
+                            None => val,
+                        };
+                        rc.borrow_mut().fields.insert(name.clone(), v.clone());
+                        Ok(v)
                     }
                     Value::ClassRef(c) => {
                         let c = c.clone();
                         if let Some(key) = self.script_class_name(&c) {
                             if !self.set_static(&key, name, val.clone()) {
-                                self.put_static(&key, name, val);
+                                self.put_static(&key, name, val.clone());
                             }
-                            Ok(())
+                            Ok(val)
                         } else {
                             let full = self.resolve_class_name(env, &c);
-                            java::set_static_field(env, &full, name, &val)
+                            java::set_static_field(env, &full, name, &val)?;
+                            Ok(val)
                         }
                     }
-                    Value::Obj(_) => java::set_field(env, &base, name, &val),
+                    Value::Obj(_) => {
+                        java::set_field(env, &base, name, &val)?;
+                        Ok(val)
+                    }
                     other => Err(format!("{} 不能赋值字段", type_name(other))),
                 }
             }

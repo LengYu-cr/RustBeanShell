@@ -308,6 +308,9 @@ open module com.example.open {
 - 脚本类没有真实类文件，`isRecord()` / `isSealed()` 等 `java.lang.Class` 元数据查不到。
 - 脚本类泛型按擦除处理；Java 类的泛型签名可通过 `JavaBridge` 的 `typeParams` / `genericMethod` / `genericConstructor` / `genericField` 查询。
 - 变量声明只对齐数值类型，不做引用类型转换：`long x = 5;` 得到 `Long`、`double d = 1;` 得到 `Double`、`float f = 2;` 得到 `Float`、`int i = 5L;` 在值放得下时收窄成 `Integer`（超出范围仍保留 `Long`，不会静默丢数据）；`Object o = 3;` 这类引用声明仍按装箱规则走。
+- 声明得到的类型会被记住，之后的**赋值、复合赋值、自增自减**都按声明类型重新收口，不会退化成 `int`：
+  `float f = 0; f = 1;` 之后 `f` 仍是 `Float`（`f / 4` 得 `0.25`），`long n = 5; n = 6;` 之后仍是 `Long`。
+  方法形参（含构造器形参）、脚本类的实例字段与静态字段同样适用；`var x = 5; x = 6;` 因为是推断类型，不收口。
 - `float` 是真正的 32 位精度，与 `double` 不通用：`0.1f == 0.1` 为 `false`；打印遵循 Java `Float.toString`（`0.1f` → `0.1`、`1.0f` → `1.0`、`1e-5f` → `1.0E-5`、`Float.MIN_VALUE` → `1.4E-45`）。
 - record 组件同样按声明类型对齐：`record R(long v)` 的 `v` 构造后一定是 `Long`，紧凑/显式构造器写入的值也会被收口；因此 `equals`/`hashCode`/`toString` 与解构模式 `instanceof R(long n)` 都基于对齐后的值。
 - 局部变量必须先初始化，`int x;` 之后直接读会被类型检查拒绝（与 Java 一致）。
