@@ -6,7 +6,10 @@ pub enum Tok {
     Int(i64),
     /// 带 `L` 后缀的整数字面量（long）。
     Long(i64),
+    /// 浮点字面量，按 Java 的 double 精度保存。
     Float(f64),
+    /// 带 `f`/`F` 后缀的浮点字面量（float）。
+    Float32(f32),
     Str(String),
     Char(char),
     P(P),
@@ -382,7 +385,13 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, String> {
             };
             let tok = match suffix {
                 Some('l') => Tok::Long(parse_int(cleaned)?),
-                Some('f') | Some('d') => Tok::Float(
+                // `f`/`F` 后缀是 float，`d`/`D` 后缀是 double（Java 语义）。
+                Some('f') => Tok::Float32(
+                    cleaned
+                        .parse::<f32>()
+                        .map_err(|_| format!("第 {line} 行: 非法浮点数 {text}"))?,
+                ),
+                Some('d') => Tok::Float(
                     cleaned
                         .parse::<f64>()
                         .map_err(|_| format!("第 {line} 行: 非法浮点数 {text}"))?,

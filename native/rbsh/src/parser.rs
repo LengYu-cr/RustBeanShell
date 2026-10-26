@@ -174,6 +174,7 @@ fn can_start_expr(t: &Tok) -> bool {
         | Tok::Int(_)
         | Tok::Long(_)
         | Tok::Float(_)
+        | Tok::Float32(_)
         | Tok::Str(_)
         | Tok::Char(_) => true,
         Tok::P(P::LParen)
@@ -1540,6 +1541,10 @@ impl Parser {
             Tok::Float(v) => {
                 self.pos += 1;
                 Ok(Expr::Float(v))
+            }
+            Tok::Float32(v) => {
+                self.pos += 1;
+                Ok(Expr::Float32(v))
             }
             Tok::Str(s) => {
                 self.pos += 1;

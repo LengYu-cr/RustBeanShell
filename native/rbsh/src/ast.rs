@@ -122,6 +122,8 @@ pub enum Expr {
     /// `1L` 形式的 long 字面量
     Long(i64),
     Float(f64),
+    /// `1.0f` 形式的 float 字面量，按 f32 精度保存。
+    Float32(f32),
     Str(String),
     Char(char),
     Bool(bool),

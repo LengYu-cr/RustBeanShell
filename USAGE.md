@@ -249,8 +249,9 @@ print(s.toUpperCase());
 - 脚本 lambda / 方法引用自动包装成 Java 函数式接口
 - 脚本数组 ↔ Java 数组双向转换；Java 原地修改（`Arrays.fill`、`Random.nextBytes` 等）会回写到脚本数组
 - 集合、`Iterable`、`Iterator`、`Map` 可被遍历 / 流式处理
-- 数字字面量区分类型：`1` 是 `int`，`1L` 是 `long`，`1.0` 是 `double`；表达式里出现 `long` 时结果提升为 `long`（`1L + 2` → `3`，装箱为 `java.lang.Long`）
-- 重载按实参类型择优：脚本方法、顶层同名函数、Java 方法与构造器都支持 `f(int)` / `f(long)` / `f(Object)` 这类组合，`1L` 精确命中 `long` / `Long` 形参
+- 数字字面量区分类型：`1` 是 `int`，`1L` 是 `long`，`1.0f` / `1.0F` 是 `float`，`1.0` / `1.0d` 是 `double`；表达式里出现 `long` 时结果提升为 `long`（`1L + 2` → `3`，装箱为 `java.lang.Long`）
+- 二元数值提升与 Java 一致：任一侧是 `double` 就按 `double` 算（`1.0f + 1.0` → `double`），否则按 `float` 算（`1.0f + 1`、`1.0f + 1L` → `float`）
+- 重载按实参类型择优：脚本方法、顶层同名函数、Java 方法与构造器都支持 `f(int)` / `f(long)` / `f(float)` / `f(Object)` 这类组合，`1L` 精确命中 `long` / `Long` 形参，`1.0f` 精确命中 `float` / `Float` 形参
 
 ### 5.1 类、接口与枚举
 
@@ -306,7 +307,8 @@ open module com.example.open {
 - 注解只跳过不保留：`@Override` 等脚本侧注解不会进入运行时元数据，反射检测为 `false`。
 - 脚本类没有真实类文件，`isRecord()` / `isSealed()` 等 `java.lang.Class` 元数据查不到。
 - 脚本类泛型按擦除处理；Java 类的泛型签名可通过 `JavaBridge` 的 `typeParams` / `genericMethod` / `genericConstructor` / `genericField` 查询。
-- 变量声明只对齐数值类型，不做引用类型转换：`long x = 5;` 得到 `Long`、`double d = 1;` 得到 `Double`、`int i = 5L;` 在值放得下时收窄成 `Integer`（超出范围仍保留 `Long`，不会静默丢数据）；`Object o = 3;` 这类引用声明仍按装箱规则走。
+- 变量声明只对齐数值类型，不做引用类型转换：`long x = 5;` 得到 `Long`、`double d = 1;` 得到 `Double`、`float f = 2;` 得到 `Float`、`int i = 5L;` 在值放得下时收窄成 `Integer`（超出范围仍保留 `Long`，不会静默丢数据）；`Object o = 3;` 这类引用声明仍按装箱规则走。
+- `float` 是真正的 32 位精度，与 `double` 不通用：`0.1f == 0.1` 为 `false`；打印遵循 Java `Float.toString`（`0.1f` → `0.1`、`1.0f` → `1.0`、`1e-5f` → `1.0E-5`、`Float.MIN_VALUE` → `1.4E-45`）。
 - record 组件同样按声明类型对齐：`record R(long v)` 的 `v` 构造后一定是 `Long`，紧凑/显式构造器写入的值也会被收口；因此 `equals`/`hashCode`/`toString` 与解构模式 `instanceof R(long n)` 都基于对齐后的值。
 - 局部变量必须先初始化，`int x;` 之后直接读会被类型检查拒绝（与 Java 一致）。
 

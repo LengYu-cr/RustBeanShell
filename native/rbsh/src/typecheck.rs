@@ -1178,6 +1178,7 @@ impl<'a, 'local> Ctx<'a, 'local> {
             Expr::Int(_) => Ok(Ty::Prim("int".to_string())),
             Expr::Long(_) => Ok(Ty::Prim("long".to_string())),
             Expr::Float(_) => Ok(Ty::Prim("double".to_string())),
+            Expr::Float32(_) => Ok(Ty::Prim("float".to_string())),
             Expr::Str(_) => Ok(Ty::Ref(TypeRef::new("java.lang.String"))),
             Expr::Char(_) => Ok(Ty::Prim("char".to_string())),
             Expr::Bool(_) => Ok(Ty::Prim("boolean".to_string())),

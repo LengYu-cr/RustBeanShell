@@ -269,6 +269,11 @@ pub fn to_java<'local>(env: &mut JNIEnv<'local>, v: &Value) -> Result<JObject<'l
             env.new_object(cls, "(D)V", &[JValue::Double(*f)])
                 .map_err(|e| e.to_string())
         }
+        Value::Float32(f) => {
+            let cls = env.find_class("java/lang/Float").map_err(|e| e.to_string())?;
+            env.new_object(cls, "(F)V", &[JValue::Float(*f)])
+                .map_err(|e| e.to_string())
+        }
         Value::Str(s) => {
             let js = new_string(env, s)?;
             Ok(js.into())
@@ -494,7 +499,7 @@ fn from_java_inner(env: &mut JNIEnv, obj: JObject) -> Result<Value, String> {
             _ => as_object(env, &obj),
         },
         Kind::Float => match call_prim(env, &obj, "floatValue", "()F") {
-            Some(JValueOwned::Float(f)) => Ok(Value::Float(f as f64)),
+            Some(JValueOwned::Float(f)) => Ok(Value::Float32(f)),
             _ => as_object(env, &obj),
         },
         Kind::Bool => match call_prim(env, &obj, "booleanValue", "()Z") {
@@ -690,6 +695,7 @@ fn reflect_narrow(method: &str, v: &Value) -> Value {
     let as_i = match v {
         Value::Int(i) | Value::Long(i) => *i,
         Value::Float(f) => *f as i64,
+        Value::Float32(f) => *f as i64,
         Value::Char(c) => *c as i64,
         Value::Bool(b) => *b as i64,
         _ => 0,
@@ -701,11 +707,13 @@ fn reflect_narrow(method: &str, v: &Value) -> Value {
         "getLong" => Value::Long(as_i),
         "getDouble" => Value::Float(match v {
             Value::Float(f) => *f,
+            Value::Float32(f) => *f as f64,
             _ => as_i as f64,
         }),
-        "getFloat" => Value::Float(match v {
-            Value::Float(f) => *f as f32 as f64,
-            _ => as_i as f32 as f64,
+        "getFloat" => Value::Float32(match v {
+            Value::Float(f) => *f as f32,
+            Value::Float32(f) => *f,
+            _ => as_i as f32,
         }),
         "getBoolean" => Value::Bool(match v {
             Value::Bool(b) => *b,

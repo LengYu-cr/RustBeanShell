@@ -70,6 +70,8 @@ pub enum Value {
     /// Java `long`：与 `int` 分开保存，用于重载分派与装箱（`java.lang.Long`）。
     Long(i64),
     Float(f64),
+    /// Java `float`：与 `double` 分开保存，用于重载分派与装箱（`java.lang.Float`）。
+    Float32(f32),
     Str(String),
     Char(char),
     Obj(GlobalRef),
@@ -88,6 +90,7 @@ impl Value {
             Value::Int(i) => *i != 0,
             Value::Long(i) => *i != 0,
             Value::Float(f) => *f != 0.0,
+            Value::Float32(f) => *f != 0.0,
             Value::Str(s) => !s.is_empty(),
             Value::Char(c) => *c != '\0',
             Value::Obj(_)
@@ -158,10 +161,54 @@ fn fmt_float(f: f64) -> String {
     }
 }
 
+/// float 的显示遵循 Java `Float.toString`：按 f32 的最短表示输出，
+/// 不能先转成 f64 再打印（否则 `0.1f` 会变成 0.10000000149011612）。
+fn fmt_float32(f: f32) -> String {
+    if f.is_nan() {
+        return "NaN".to_string();
+    }
+    if f.is_infinite() {
+        return if f > 0.0 {
+            "Infinity".to_string()
+        } else {
+            "-Infinity".to_string()
+        };
+    }
+    let a = f.abs();
+    if a == 0.0 {
+        return if f.is_sign_negative() {
+            "-0.0".to_string()
+        } else {
+            "0.0".to_string()
+        };
+    }
+    // Java 在 [1e-3, 1e7) 区间用小数形式，其余用科学计数法。
+    if (1e-3..1e7).contains(&a) {
+        let s = format!("{f}");
+        if s.contains('.') {
+            s
+        } else {
+            format!("{s}.0")
+        }
+    } else {
+        // Rust 输出 `1.234e8`，改成 Java 的 `1.234E8`。
+        // Java 的科学计数法尾数至少两位有效数字（`Float.MIN_VALUE` 是 `1.4E-45`
+        // 而不是 `1.0E-45`），最短表示只有一位时补一位。
+        let mut s = format!("{f:e}");
+        let (mant, _) = s.split_once('e').unwrap_or((s.as_str(), "0"));
+        if !mant.contains('.') {
+            s = format!("{f:.1e}");
+        }
+        let (mant, exp) = s.split_once('e').unwrap_or((s.as_str(), "0"));
+        format!("{mant}E{exp}")
+    }
+}
+
 fn as_int(v: &Value) -> Option<i64> {
     match v {
         Value::Int(i) | Value::Long(i) => Some(*i),
         Value::Float(f) => Some(*f as i64),
+        Value::Float32(f) => Some(*f as i64),
         Value::Bool(b) => Some(if *b { 1 } else { 0 }),
         Value::Char(c) => Some(*c as i64),
         _ => None,
@@ -172,7 +219,19 @@ fn as_f64(v: &Value) -> Option<f64> {
     match v {
         Value::Int(i) | Value::Long(i) => Some(*i as f64),
         Value::Float(f) => Some(*f),
+        Value::Float32(f) => Some(*f as f64),
         Value::Char(c) => Some(*c as i64 as f64),
+        _ => None,
+    }
+}
+
+/// 取 f32 视角的值：float 原样返回，整型/char 按 Java 拓宽规则转换。
+fn as_f32(v: &Value) -> Option<f32> {
+    match v {
+        Value::Int(i) | Value::Long(i) => Some(*i as f32),
+        Value::Float32(f) => Some(*f),
+        Value::Float(f) => Some(*f as f32),
+        Value::Char(c) => Some(*c as i64 as f32),
         _ => None,
     }
 }
@@ -196,6 +255,7 @@ fn type_name(v: &Value) -> &'static str {
         Value::Int(_) => "int",
         Value::Long(_) => "long",
         Value::Float(_) => "double",
+        Value::Float32(_) => "float",
         Value::Str(_) => "String",
         Value::Char(_) => "char",
         Value::Obj(_) => "Object",
@@ -262,6 +322,7 @@ fn display(env: &mut JNIEnv, v: &Value) -> String {
         Value::Int(i) => i.to_string(),
         Value::Long(i) => i.to_string(),
         Value::Float(f) => fmt_float(*f),
+        Value::Float32(f) => fmt_float32(*f),
         Value::Str(s) => s.clone(),
         Value::Char(c) => c.to_string(),
         Value::Array(items) => {
@@ -445,7 +506,14 @@ fn coerce_decl(ty: &TypeRef, v: Value) -> Value {
             }
             other => other,
         },
-        "float" | "double" => match v {
+        "float" => match v {
+            Value::Float(f) => Value::Float32(f as f32),
+            Value::Int(i) | Value::Long(i) => Value::Float32(i as f32),
+            Value::Char(c) => Value::Float32(c as i64 as f32),
+            other => other,
+        },
+        "double" => match v {
+            Value::Float32(f) => Value::Float(f as f64),
             Value::Int(i) | Value::Long(i) => Value::Float(i as f64),
             Value::Char(c) => Value::Float(c as i64 as f64),
             other => other,
@@ -510,7 +578,8 @@ fn default_value(elem_type: &str) -> Value {
     match elem_type {
         "int" | "short" | "byte" => Value::Int(0),
         "long" => Value::Long(0),
-        "float" | "double" => Value::Float(0.0),
+        "float" => Value::Float32(0.0),
+        "double" => Value::Float(0.0),
         "boolean" => Value::Bool(false),
         "char" => Value::Char('\0'),
         _ => Value::Null,
@@ -1068,6 +1137,13 @@ impl Session {
             Value::Float(_) => match simple {
                 "double" | "Double" => Some(8),
                 "float" | "Float" => Some(7),
+                "Number" => Some(3),
+                "Object" => Some(1),
+                _ => None,
+            },
+            Value::Float32(_) => match simple {
+                "float" | "Float" => Some(8),
+                "double" | "Double" => Some(7),
                 "Number" => Some(3),
                 "Object" => Some(1),
                 _ => None,
@@ -1680,6 +1756,7 @@ impl Session {
                 Value::Int(i) | Value::Long(i) => *i,
                 Value::Char(ch) => *ch as i64,
                 Value::Float(f) => f.to_bits() as i64,
+                Value::Float32(f) => f.to_bits() as i64,
                 Value::Str(s) => string_hash(s),
                 other => string_hash(&self.stringify(env, other)),
             };
@@ -2672,6 +2749,7 @@ impl Session {
             Expr::Int(i) => Ok(Value::Int(*i)),
             Expr::Long(i) => Ok(Value::Long(*i)),
             Expr::Float(f) => Ok(Value::Float(*f)),
+            Expr::Float32(f) => Ok(Value::Float32(*f)),
             Expr::Str(s) => Ok(Value::Str(s.clone())),
             Expr::Char(c) => Ok(Value::Char(*c)),
             Expr::Bool(b) => Ok(Value::Bool(*b)),
@@ -2726,12 +2804,13 @@ impl Session {
                         Value::Int(i) => Ok(Value::Int(i.wrapping_neg())),
                         Value::Long(i) => Ok(Value::Long(i.wrapping_neg())),
                         Value::Float(f) => Ok(Value::Float(-f)),
+                        Value::Float32(f) => Ok(Value::Float32(-f)),
                         Value::Char(c) => Ok(Value::Int(-(*c as i64))),
                         Value::Bool(b) => Ok(Value::Int(if *b { -1 } else { 0 })),
                         other => Err(format!("不能对 {} 取负", type_name(other))),
                     },
                     UnOp::Plus => match &v {
-                        Value::Int(_) | Value::Long(_) | Value::Float(_) => Ok(v),
+                        Value::Int(_) | Value::Long(_) | Value::Float(_) | Value::Float32(_) => Ok(v),
                         Value::Char(c) => Ok(Value::Int(*c as i64)),
                         other => Err(format!("不能对 {} 取正", type_name(other))),
                     },
@@ -2900,6 +2979,7 @@ impl Session {
                     Value::Int(i) => Value::Int(i.wrapping_add(*delta)),
                     Value::Long(i) => Value::Long(i.wrapping_add(*delta)),
                     Value::Float(f) => Value::Float(*f + *delta as f64),
+                    Value::Float32(f) => Value::Float32(*f + *delta as f32),
                     Value::Char(c) => {
                         let code = (*c as i64).wrapping_add(*delta) as u32 & 0xFFFF;
                         Value::Char(char::from_u32(code).unwrap_or('\0'))
@@ -2994,7 +3074,10 @@ impl Session {
             "int" | "short" | "byte" | "long" | "Integer" | "Short" | "Byte" | "Long"
             | "Number" => return matches!(v, Value::Int(_) | Value::Long(_) | Value::Char(_)),
             "float" | "double" | "Float" | "Double" => {
-                return matches!(v, Value::Int(_) | Value::Long(_) | Value::Float(_) | Value::Char(_))
+                return matches!(
+                    v,
+                    Value::Int(_) | Value::Long(_) | Value::Float(_) | Value::Float32(_) | Value::Char(_)
+                )
             }
             "boolean" | "Boolean" => return matches!(v, Value::Bool(_)),
             "char" | "Character" => return matches!(v, Value::Char(_)),
@@ -3776,7 +3859,7 @@ impl Session {
                 "java.lang.NullPointerException: 在 null 上调用 {name}"
             )),
             // 基本类型先装箱再调用 Java 方法（getClass / intValue 等）
-            Value::Int(_) | Value::Long(_) | Value::Float(_) | Value::Bool(_) => {
+            Value::Int(_) | Value::Long(_) | Value::Float(_) | Value::Float32(_) | Value::Bool(_) => {
                 java::invoke(env, base, name, vals)
             }
         }
@@ -4008,7 +4091,32 @@ impl Session {
                 _ => Ok(num(a.wrapping_add(b))),
             };
         }
-        let (a, b) = match (as_f64(l), as_f64(r)) {
+        // Java 二元数值提升：只要有一侧是 double 就按 double 算，否则两侧都是
+        // float/int 时按 float 算（`1.0f + 1` 是 float，`1.0f + 1.0` 是 double）。
+        let is_double = matches!(l, Value::Float(_)) || matches!(r, Value::Float(_));
+        if is_double {
+            let (a, b) = match (as_f64(l), as_f64(r)) {
+                (Some(a), Some(b)) => (a, b),
+                _ => {
+                    return Err(format!(
+                        "运算符 {} 不支持 {} 和 {}",
+                        op_name(op),
+                        type_name(l),
+                        type_name(r)
+                    ))
+                }
+            };
+            return Ok(Value::Float(match op {
+                BinOp::Add => a + b,
+                BinOp::Sub => a - b,
+                BinOp::Mul => a * b,
+                BinOp::Div => a / b,
+                BinOp::Mod => a % b,
+                _ => return Err(format!("{} 不支持浮点数", op_name(op))),
+            }));
+        }
+        // 至少一侧是 float32 且没有 double：结果按 f32 计算，与 Java 一致。
+        let (a, b) = match (as_f32(l), as_f32(r)) {
             (Some(a), Some(b)) => (a, b),
             _ => {
                 return Err(format!(
@@ -4019,7 +4127,7 @@ impl Session {
                 ))
             }
         };
-        Ok(Value::Float(match op {
+        Ok(Value::Float32(match op {
             BinOp::Add => a + b,
             BinOp::Sub => a - b,
             BinOp::Mul => a * b,
@@ -4088,7 +4196,18 @@ impl Session {
                 };
                 Ok(Value::Int(n))
             }
-            "float" | "double" => {
+            "float" => {
+                let f = match &v {
+                    Value::Str(s) => s
+                        .trim()
+                        .parse::<f32>()
+                        .map_err(|_| format!("java.lang.NumberFormatException: {s}"))?,
+                    other => as_f32(other)
+                        .ok_or_else(|| format!("不能把 {} 转成 {ty}", type_name(other)))?,
+                };
+                Ok(Value::Float32(f))
+            }
+            "double" => {
                 let f = match &v {
                     Value::Str(s) => s
                         .trim()
