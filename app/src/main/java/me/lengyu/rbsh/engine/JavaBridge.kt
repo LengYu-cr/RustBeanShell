@@ -605,10 +605,10 @@ internal object JavaBridge {
         }
         // 热循环里几乎总是命中同一个重载（如 `StringBuilder.append` 有 11 个候选）：
         // 先只验证上次选中的那个，匹配就直接返回，避免每次都把所有候选打分一遍。
-        // 含数组形参时不走快路径：脚本数组对 int[]/double[]/byte[] 都算"可转换"，
-        // 缓存 sort(int[]) 后会把 double[] 也交给它（2.5 被截断成 2）。
+        // 必须要求实参类型与形参**完全**一致：像 f(int)/f(long) 这类共存重载，
+        // 放宽成“可转换”会把 long 实参交给缓存的 int 版本（反之亦然）。
         cached.last?.let { c ->
-            if (c.types.none { it.isArray } && scoreArgs(c.types, c.varargs, args) >= 0) {
+            if (strictArgs(c.types, c.varargs, args)) {
                 return c.method
             }
         }
@@ -623,6 +623,16 @@ internal object JavaBridge {
         }
         best?.let { cached.last = it }
         return best?.method
+    }
+
+    /** 快速命中条件：实参的运行时装箱类型与形参一一严格对应（不做拓宽/截断）。 */
+    private fun strictArgs(types: Array<Class<*>>, varargs: Boolean, args: Array<Any?>): Boolean {
+        if (varargs || types.size != args.size) return false
+        for (i in types.indices) {
+            val a = args[i] ?: return false
+            if (a.javaClass != box(types[i])) return false
+        }
+        return true
     }
 
     private data class MethodKey(val owner: Class<*>, val name: String, val argc: Int)
@@ -793,21 +803,27 @@ internal object JavaBridge {
             return if (exact) 6 else 3
         }
         val boxed = box(type)
-        if (boxed.isInstance(arg)) {
-            return if (type.isPrimitive) 4 else 5
+        if (type.isPrimitive) {
+            // 基本类型形参按 Java 重载三阶段打分：精确类型 > 数值拓宽 > 不可用。
+            if (boxed == arg.javaClass) return 8
+            if (arg is Number) {
+                return when (boxed) {
+                    Long::class.javaObjectType,
+                    Double::class.javaObjectType,
+                    Float::class.javaObjectType,
+                    Int::class.javaObjectType,
+                    Short::class.javaObjectType,
+                    Byte::class.javaObjectType -> 3
+                    else -> -1
+                }
+            }
+            return -1
         }
-        if (arg is Number) {
-            return if (boxed == Long::class.javaObjectType ||
-                boxed == Double::class.javaObjectType ||
-                boxed == Float::class.javaObjectType ||
-                boxed == Int::class.javaObjectType ||
-                boxed == Short::class.javaObjectType ||
-                boxed == Byte::class.javaObjectType
-            ) 2 else -1
-        }
-        if (arg is Char && (boxed == String::class.java || type == Char::class.java)) return 2
+        // Object 形参需要装箱，优先级最低，避免抢走 long/int 等精确匹配。
         if (type == Any::class.java) return 1
-        if (boxed.isAssignableFrom(arg.javaClass)) return 3
+        if (arg.javaClass == type) return 7
+        if (type.isInstance(arg)) return 5
+        if (arg is Char && type == String::class.java) return 3
         return -1
     }
 

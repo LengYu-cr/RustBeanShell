@@ -4,6 +4,8 @@
 pub enum Tok {
     Ident(String),
     Int(i64),
+    /// 带 `L` 后缀的整数字面量（long）。
+    Long(i64),
     Float(f64),
     Str(String),
     Char(char),
@@ -379,7 +381,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, String> {
                 }
             };
             let tok = match suffix {
-                Some('l') => Tok::Int(parse_int(cleaned)?),
+                Some('l') => Tok::Long(parse_int(cleaned)?),
                 Some('f') | Some('d') => Tok::Float(
                     cleaned
                         .parse::<f64>()

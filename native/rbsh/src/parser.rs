@@ -170,7 +170,12 @@ fn looks_like_type(name: &str) -> bool {
 
 fn can_start_expr(t: &Tok) -> bool {
     match t {
-        Tok::Ident(_) | Tok::Int(_) | Tok::Float(_) | Tok::Str(_) | Tok::Char(_) => true,
+        Tok::Ident(_)
+        | Tok::Int(_)
+        | Tok::Long(_)
+        | Tok::Float(_)
+        | Tok::Str(_)
+        | Tok::Char(_) => true,
         Tok::P(P::LParen)
         | Tok::P(P::Not)
         | Tok::P(P::Tilde)
@@ -1527,6 +1532,10 @@ impl Parser {
             Tok::Int(v) => {
                 self.pos += 1;
                 Ok(Expr::Int(v))
+            }
+            Tok::Long(v) => {
+                self.pos += 1;
+                Ok(Expr::Long(v))
             }
             Tok::Float(v) => {
                 self.pos += 1;

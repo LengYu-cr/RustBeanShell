@@ -119,6 +119,8 @@ pub enum LambdaBody {
 #[derive(Debug, Clone)]
 pub enum Expr {
     Int(i64),
+    /// `1L` 形式的 long 字面量
+    Long(i64),
     Float(f64),
     Str(String),
     Char(char),

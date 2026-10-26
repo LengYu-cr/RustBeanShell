@@ -67,6 +67,8 @@ pub enum Value {
     Null,
     Bool(bool),
     Int(i64),
+    /// Java `long`：与 `int` 分开保存，用于重载分派与装箱（`java.lang.Long`）。
+    Long(i64),
     Float(f64),
     Str(String),
     Char(char),
@@ -84,6 +86,7 @@ impl Value {
             Value::Null => false,
             Value::Bool(b) => *b,
             Value::Int(i) => *i != 0,
+            Value::Long(i) => *i != 0,
             Value::Float(f) => *f != 0.0,
             Value::Str(s) => !s.is_empty(),
             Value::Char(c) => *c != '\0',
@@ -157,7 +160,7 @@ fn fmt_float(f: f64) -> String {
 
 fn as_int(v: &Value) -> Option<i64> {
     match v {
-        Value::Int(i) => Some(*i),
+        Value::Int(i) | Value::Long(i) => Some(*i),
         Value::Float(f) => Some(*f as i64),
         Value::Bool(b) => Some(if *b { 1 } else { 0 }),
         Value::Char(c) => Some(*c as i64),
@@ -167,7 +170,7 @@ fn as_int(v: &Value) -> Option<i64> {
 
 fn as_f64(v: &Value) -> Option<f64> {
     match v {
-        Value::Int(i) => Some(*i as f64),
+        Value::Int(i) | Value::Long(i) => Some(*i as f64),
         Value::Float(f) => Some(*f),
         Value::Char(c) => Some(*c as i64 as f64),
         _ => None,
@@ -176,10 +179,14 @@ fn as_f64(v: &Value) -> Option<f64> {
 
 fn int_operand(v: &Value) -> Option<i64> {
     match v {
-        Value::Int(i) => Some(*i),
+        Value::Int(i) | Value::Long(i) => Some(*i),
         Value::Char(c) => Some(*c as i64),
         _ => None,
     }
+}
+
+fn is_long(v: &Value) -> bool {
+    matches!(v, Value::Long(_))
 }
 
 fn type_name(v: &Value) -> &'static str {
@@ -187,6 +194,7 @@ fn type_name(v: &Value) -> &'static str {
         Value::Null => "null",
         Value::Bool(_) => "boolean",
         Value::Int(_) => "int",
+        Value::Long(_) => "long",
         Value::Float(_) => "double",
         Value::Str(_) => "String",
         Value::Char(_) => "char",
@@ -252,6 +260,7 @@ fn display(env: &mut JNIEnv, v: &Value) -> String {
         Value::Null => "null".to_string(),
         Value::Bool(b) => b.to_string(),
         Value::Int(i) => i.to_string(),
+        Value::Long(i) => i.to_string(),
         Value::Float(f) => fmt_float(*f),
         Value::Str(s) => s.clone(),
         Value::Char(c) => c.to_string(),
@@ -445,7 +454,8 @@ fn classify(flow: Flow, label: Option<&str>) -> LoopAction {
 
 fn default_value(elem_type: &str) -> Value {
     match elem_type {
-        "int" | "long" | "short" | "byte" => Value::Int(0),
+        "int" | "short" | "byte" => Value::Int(0),
+        "long" => Value::Long(0),
         "float" | "double" => Value::Float(0.0),
         "boolean" => Value::Bool(false),
         "char" => Value::Char('\0'),
@@ -989,6 +999,13 @@ impl Session {
                 "int" | "Integer" => Some(8),
                 "long" | "Long" => Some(7),
                 "short" | "Short" | "byte" | "Byte" => Some(6),
+                "float" | "Float" | "double" | "Double" | "Number" => Some(4),
+                "Comparable" | "Serializable" => Some(2),
+                "Object" => Some(1),
+                _ => None,
+            },
+            Value::Long(_) => match simple {
+                "long" | "Long" => Some(8),
                 "float" | "Float" | "double" | "Double" | "Number" => Some(4),
                 "Comparable" | "Serializable" => Some(2),
                 "Object" => Some(1),
@@ -1584,7 +1601,7 @@ impl Session {
                         1237
                     }
                 }
-                Value::Int(i) => *i,
+                Value::Int(i) | Value::Long(i) => *i,
                 Value::Char(ch) => *ch as i64,
                 Value::Float(f) => f.to_bits() as i64,
                 Value::Str(s) => string_hash(s),
@@ -2572,6 +2589,7 @@ impl Session {
     fn eval(&mut self, env: &mut JNIEnv, e: &Expr) -> Result<Value, String> {
         match e {
             Expr::Int(i) => Ok(Value::Int(*i)),
+            Expr::Long(i) => Ok(Value::Long(*i)),
             Expr::Float(f) => Ok(Value::Float(*f)),
             Expr::Str(s) => Ok(Value::Str(s.clone())),
             Expr::Char(c) => Ok(Value::Char(*c)),
@@ -2625,18 +2643,23 @@ impl Session {
                     UnOp::Not => Ok(Value::Bool(!v.truthy())),
                     UnOp::Neg => match &v {
                         Value::Int(i) => Ok(Value::Int(i.wrapping_neg())),
+                        Value::Long(i) => Ok(Value::Long(i.wrapping_neg())),
                         Value::Float(f) => Ok(Value::Float(-f)),
                         Value::Char(c) => Ok(Value::Int(-(*c as i64))),
                         Value::Bool(b) => Ok(Value::Int(if *b { -1 } else { 0 })),
                         other => Err(format!("不能对 {} 取负", type_name(other))),
                     },
                     UnOp::Plus => match &v {
-                        Value::Int(_) | Value::Float(_) => Ok(v),
+                        Value::Int(_) | Value::Long(_) | Value::Float(_) => Ok(v),
                         Value::Char(c) => Ok(Value::Int(*c as i64)),
                         other => Err(format!("不能对 {} 取正", type_name(other))),
                     },
                     UnOp::BitNot => match int_operand(&v) {
-                        Some(i) => Ok(Value::Int(!i)),
+                        Some(i) => Ok(if is_long(&v) {
+                            Value::Long(!i)
+                        } else {
+                            Value::Int(!i)
+                        }),
                         None => Err(format!("不能对 {} 取反", type_name(&v))),
                     },
                 }
@@ -2794,6 +2817,7 @@ impl Session {
                 let old = self.eval(env, target)?;
                 let new = match &old {
                     Value::Int(i) => Value::Int(i.wrapping_add(*delta)),
+                    Value::Long(i) => Value::Long(i.wrapping_add(*delta)),
                     Value::Float(f) => Value::Float(*f + *delta as f64),
                     Value::Char(c) => {
                         let code = (*c as i64).wrapping_add(*delta) as u32 & 0xFFFF;
@@ -2887,9 +2911,9 @@ impl Session {
         let simple = ty.rsplit('.').next().unwrap_or(ty);
         match simple {
             "int" | "short" | "byte" | "long" | "Integer" | "Short" | "Byte" | "Long"
-            | "Number" => return matches!(v, Value::Int(_) | Value::Char(_)),
+            | "Number" => return matches!(v, Value::Int(_) | Value::Long(_) | Value::Char(_)),
             "float" | "double" | "Float" | "Double" => {
-                return matches!(v, Value::Int(_) | Value::Float(_) | Value::Char(_))
+                return matches!(v, Value::Int(_) | Value::Long(_) | Value::Float(_) | Value::Char(_))
             }
             "boolean" | "Boolean" => return matches!(v, Value::Bool(_)),
             "char" | "Character" => return matches!(v, Value::Char(_)),
@@ -3671,7 +3695,7 @@ impl Session {
                 "java.lang.NullPointerException: 在 null 上调用 {name}"
             )),
             // 基本类型先装箱再调用 Java 方法（getClass / intValue 等）
-            Value::Int(_) | Value::Float(_) | Value::Bool(_) => {
+            Value::Int(_) | Value::Long(_) | Value::Float(_) | Value::Bool(_) => {
                 java::invoke(env, base, name, vals)
             }
         }
@@ -3874,30 +3898,33 @@ impl Session {
 
     fn arith(&mut self, op: BinOp, l: &Value, r: &Value) -> Result<Value, String> {
         if let (Some(a), Some(b)) = (int_operand(l), int_operand(r)) {
+            // Java 二元数值提升：任一操作数为 long 时结果也是 long。
+            let long = is_long(l) || is_long(r);
+            let num = |n: i64| if long { Value::Long(n) } else { Value::Int(n) };
             return match op {
-                BinOp::Sub => Ok(Value::Int(a.wrapping_sub(b))),
-                BinOp::Mul => Ok(Value::Int(a.wrapping_mul(b))),
+                BinOp::Sub => Ok(num(a.wrapping_sub(b))),
+                BinOp::Mul => Ok(num(a.wrapping_mul(b))),
                 BinOp::Div => {
                     if b == 0 {
                         Err("java.lang.ArithmeticException: / by zero".to_string())
                     } else {
-                        Ok(Value::Int(a.wrapping_div(b)))
+                        Ok(num(a.wrapping_div(b)))
                     }
                 }
                 BinOp::Mod => {
                     if b == 0 {
                         Err("java.lang.ArithmeticException: / by zero".to_string())
                     } else {
-                        Ok(Value::Int(a.wrapping_rem(b)))
+                        Ok(num(a.wrapping_rem(b)))
                     }
                 }
-                BinOp::BitAnd => Ok(Value::Int(a & b)),
-                BinOp::BitOr => Ok(Value::Int(a | b)),
-                BinOp::BitXor => Ok(Value::Int(a ^ b)),
-                BinOp::Shl => Ok(Value::Int(a.wrapping_shl((b as u32) & 63))),
-                BinOp::Shr => Ok(Value::Int(((a as i64) >> ((b as u32) & 63)) as i64)),
-                BinOp::ShrU => Ok(Value::Int(((a as u64) >> ((b as u32) & 63)) as i64)),
-                _ => Ok(Value::Int(a.wrapping_add(b))),
+                BinOp::BitAnd => Ok(num(a & b)),
+                BinOp::BitOr => Ok(num(a | b)),
+                BinOp::BitXor => Ok(num(a ^ b)),
+                BinOp::Shl => Ok(num(a.wrapping_shl((b as u32) & 63))),
+                BinOp::Shr => Ok(num(((a as i64) >> ((b as u32) & 63)) as i64)),
+                BinOp::ShrU => Ok(num(((a as u64) >> ((b as u32) & 63)) as i64)),
+                _ => Ok(num(a.wrapping_add(b))),
             };
         }
         let (a, b) = match (as_f64(l), as_f64(r)) {
@@ -3949,7 +3976,19 @@ impl Session {
         v: Value,
     ) -> Result<Value, String> {
         match ty {
-            "int" | "long" | "short" | "byte" => {
+            "long" => {
+                let n = match &v {
+                    Value::Str(s) => s
+                        .trim()
+                        .parse::<i64>()
+                        .or_else(|_| s.trim().parse::<f64>().map(|f| f as i64))
+                        .map_err(|_| format!("java.lang.NumberFormatException: {s}"))?,
+                    other => as_int(other)
+                        .ok_or_else(|| format!("不能把 {} 转成 {ty}", type_name(other)))?,
+                };
+                Ok(Value::Long(n))
+            }
+            "int" | "short" | "byte" => {
                 let n = match &v {
                     Value::Str(s) => s
                         .trim()

@@ -259,6 +259,11 @@ pub fn to_java<'local>(env: &mut JNIEnv<'local>, v: &Value) -> Result<JObject<'l
                     .map_err(|e| e.to_string())
             }
         }
+        Value::Long(i) => {
+            let cls = env.find_class("java/lang/Long").map_err(|e| e.to_string())?;
+            env.new_object(cls, "(J)V", &[JValue::Long(*i)])
+                .map_err(|e| e.to_string())
+        }
         Value::Float(f) => {
             let cls = env.find_class("java/lang/Double").map_err(|e| e.to_string())?;
             env.new_object(cls, "(D)V", &[JValue::Double(*f)])
@@ -481,7 +486,7 @@ fn from_java_inner(env: &mut JNIEnv, obj: JObject) -> Result<Value, String> {
             _ => as_object(env, &obj),
         },
         Kind::Long => match call_prim(env, &obj, "longValue", "()J") {
-            Some(JValueOwned::Long(l)) => Ok(Value::Int(l)),
+            Some(JValueOwned::Long(l)) => Ok(Value::Long(l)),
             _ => as_object(env, &obj),
         },
         Kind::Double => match call_prim(env, &obj, "doubleValue", "()D") {
@@ -683,7 +688,7 @@ fn array_reflect(method: &str, args: &[Value]) -> Option<Result<Value, String>> 
 /// 按反射方法名把值窄化成对应基本类型（`getInt`/`setInt` 等）。
 fn reflect_narrow(method: &str, v: &Value) -> Value {
     let as_i = match v {
-        Value::Int(i) => *i,
+        Value::Int(i) | Value::Long(i) => *i,
         Value::Float(f) => *f as i64,
         Value::Char(c) => *c as i64,
         Value::Bool(b) => *b as i64,
@@ -693,7 +698,7 @@ fn reflect_narrow(method: &str, v: &Value) -> Value {
         "getInt" => Value::Int(as_i as i32 as i64),
         "getShort" => Value::Int(as_i as i16 as i64),
         "getByte" => Value::Int(as_i as i8 as i64),
-        "getLong" => Value::Int(as_i),
+        "getLong" => Value::Long(as_i),
         "getDouble" => Value::Float(match v {
             Value::Float(f) => *f,
             _ => as_i as f64,

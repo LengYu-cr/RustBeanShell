@@ -1176,6 +1176,7 @@ impl<'a, 'local> Ctx<'a, 'local> {
     fn infer(&mut self, e: &Expr) -> Result<Ty, String> {
         match e {
             Expr::Int(_) => Ok(Ty::Prim("int".to_string())),
+            Expr::Long(_) => Ok(Ty::Prim("long".to_string())),
             Expr::Float(_) => Ok(Ty::Prim("double".to_string())),
             Expr::Str(_) => Ok(Ty::Ref(TypeRef::new("java.lang.String"))),
             Expr::Char(_) => Ok(Ty::Prim("char".to_string())),
@@ -1984,7 +1985,7 @@ fn const_label_name(e: &Expr) -> Option<String> {
         Expr::Var(n) => Some(n.clone()),
         Expr::Member(_, n) => Some(n.clone()),
         Expr::Bool(b) => Some(if *b { "true" } else { "false" }.to_string()),
-        Expr::Int(v) => Some(v.to_string()),
+        Expr::Int(v) | Expr::Long(v) => Some(v.to_string()),
         _ => None,
     }
 }
