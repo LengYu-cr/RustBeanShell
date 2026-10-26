@@ -1,0 +1,781 @@
+package me.lengyu.rbsh.engine
+
+import android.app.Activity
+import android.os.Handler
+import android.os.Looper
+import java.lang.ref.WeakReference
+import java.lang.reflect.Field
+import java.lang.reflect.GenericArrayType
+import java.lang.reflect.InvocationTargetException
+import java.lang.reflect.Method
+import java.lang.reflect.ParameterizedType
+import java.lang.reflect.Type
+import java.lang.reflect.TypeVariable
+import java.lang.reflect.WildcardType
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+
+/**
+ * Rust 解释器与 Java 反射之间的唯一通道。
+ *
+ * Rust 侧只会调用这里的固定静态方法，方法名/重载/装箱都由 Kotlin 处理。
+ */
+internal object JavaBridge {
+
+    private val NONE = Any()
+    private val classCache = ConcurrentHashMap<String, Any>()
+    private val methodCache = ConcurrentHashMap<MethodKey, CandidateList>()
+
+    // typeTag 的返回值标签，必须与 Rust 侧 java.rs 的 Kind 保持一致。
+    private const val TAG_NULL = 0
+    private const val TAG_ARRAY = 1
+    private const val TAG_STRING = 2
+    private const val TAG_INT = 3
+    private const val TAG_LONG = 4
+    private const val TAG_DOUBLE = 5
+    private const val TAG_FLOAT = 6
+    private const val TAG_BOOLEAN = 7
+    private const val TAG_CHAR = 8
+    private const val TAG_SCRIPT = 9
+    private const val TAG_OTHER = 10
+
+    @JvmStatic
+    fun newInstance(className: String, args: Array<Any?>): Any {
+        val cls = resolveClass(className) ?: throw IllegalArgumentException("找不到类: $className")
+        val ctor = cls.declaredConstructors
+            .filter { it.isVarArgs && args.size >= it.parameterCount - 1 || it.parameterCount == args.size }
+            .map { it to scoreArgs(it.parameterTypes, it.isVarArgs, args) }
+            .filter { it.second >= 0 }
+            .maxByOrNull { it.second }
+            ?.first
+            ?: throw IllegalArgumentException("找不到 $className/${args.size} 的构造函数")
+        try {
+            ctor.isAccessible = true
+            val real = prepareArgs(ctor.parameterTypes, ctor.isVarArgs, args)
+            return ctor.newInstance(*real)
+        } catch (e: InvocationTargetException) {
+            throw e.targetException
+        }
+    }
+
+    private var activityRef: WeakReference<Activity>? = null
+
+    /** 由宿主 Activity 安装上下文，供脚本通过 `JavaBridge.activity()` 获取。 */
+    fun attach(activity: Activity) {
+        activityRef = WeakReference(activity)
+    }
+
+    @JvmStatic
+    fun activity(): Any? = activityRef?.get()
+
+    /** 把脚本回调切到 UI 线程执行（脚本本身跑在 IO 线程），同步等待结果。 */
+    @JvmStatic
+    fun ui(action: Runnable) {
+        val main = Looper.getMainLooper()
+        if (Looper.myLooper() === main) {
+            action.run()
+            return
+        }
+        val latch = CountDownLatch(1)
+        var failure: Throwable? = null
+        Handler(main).post {
+            try {
+                action.run()
+            } catch (t: Throwable) {
+                failure = t
+            } finally {
+                latch.countDown()
+            }
+        }
+        if (!latch.await(10, TimeUnit.SECONDS)) {
+            throw IllegalStateException("等待 UI 线程超时")
+        }
+        failure?.let { throw it }
+    }
+
+    @JvmStatic
+    fun invoke(target: Any, name: String, args: Array<Any?>): Any? {
+        val method = findMethod(target.javaClass, name, args)
+            ?: throw IllegalArgumentException("${target.javaClass.name} 没有可匹配的 $name/${args.size}")
+        return call(target, method, args)
+    }
+
+    @JvmStatic
+    fun callStatic(className: String, name: String, args: Array<Any?>): Any? {
+        val cls = resolveClass(className) ?: throw IllegalArgumentException("找不到类: $className")
+        val method = findMethod(cls, name, args)
+            ?: throw IllegalArgumentException("$className 没有可匹配的静态方法 $name/${args.size}")
+        return call(null, method, args)
+    }
+
+    @JvmStatic
+    fun getStaticField(className: String, name: String): Any? {
+        val cls = resolveClass(className) ?: throw IllegalArgumentException("找不到类: $className")
+        val field = findField(cls, name)
+            ?: throw IllegalArgumentException("$className 没有字段 $name")
+        field.isAccessible = true
+        return field.get(null)
+    }
+
+    @JvmStatic
+    fun getField(target: Any, name: String): Any? {
+        val field = findField(target.javaClass, name)
+            ?: throw IllegalArgumentException("${target.javaClass.name} 没有字段 $name")
+        field.isAccessible = true
+        return field.get(target)
+    }
+
+    @JvmStatic
+    fun toStringValue(value: Any?): String = value?.toString() ?: "null"
+
+    @JvmStatic
+    fun isClass(name: String): Boolean = resolveClass(name) != null
+
+    /** Java 数组装箱成 Object[]（基本类型数组也适用）；非数组返回 null。 */
+    @JvmStatic
+    fun boxArray(value: Any?): Array<Any?>? {
+        if (value == null || !value.javaClass.isArray) return null
+        val len = java.lang.reflect.Array.getLength(value)
+        return Array(len) { i -> java.lang.reflect.Array.get(value, i) }
+    }
+
+    /**
+     * 返回值分类标签。
+     *
+     * Rust 侧原先要逐个 `IsInstanceOf`（String/Integer/.../ScriptHandle）才能决定
+     * 怎么转换，一次返回值就是十几次 JNI 调用；改成由 Java 侧一次判完后返回标签，
+     * Rust 只做一次静态调用。
+     */
+    @JvmStatic
+    fun typeTag(value: Any?): Int {
+        if (value == null) return TAG_NULL
+        if (value.javaClass.isArray) return TAG_ARRAY
+        return when (value) {
+            is String -> TAG_STRING
+            is Int -> TAG_INT
+            is Long -> TAG_LONG
+            is Double -> TAG_DOUBLE
+            is Float -> TAG_FLOAT
+            is Boolean -> TAG_BOOLEAN
+            is Char -> TAG_CHAR
+            is ScriptHandle -> TAG_SCRIPT
+            else -> TAG_OTHER
+        }
+    }
+
+    @JvmStatic
+    fun isInstance(value: Any?, className: String): Boolean {
+        val cls = resolveClass(className) ?: return false
+        return cls.isInstance(value)
+    }
+
+    /** Rust 侧脚本 lambda 的标记对象工厂。 */
+    @JvmStatic
+    fun lambdaHandle(session: Long, id: Long): Any = LambdaHandle(session, id)
+
+    /** Rust 侧脚本实例的标记对象工厂。 */
+    @JvmStatic
+    fun scriptHandle(id: Long): Any = ScriptHandle(id)
+
+    /** 某个类是否存在匹配实参的静态方法。 */
+    @JvmStatic
+    fun hasStaticMethod(className: String, name: String, args: Array<Any?>): Boolean {
+        val cls = resolveClass(className) ?: return false
+        val method = findMethod(cls, name, args) ?: return false
+        return java.lang.reflect.Modifier.isStatic(method.modifiers)
+    }
+
+    /** 某个类是否存在指定名字的方法。 */
+    @JvmStatic
+    fun hasMethod(className: String, name: String): Boolean {
+        val cls = resolveClass(className) ?: return false
+        return cls.methods.any { it.name == name } || cls.declaredMethods.any { it.name == name }
+    }
+
+    /** 某个类型是否是接口。 */
+    @JvmStatic
+    fun isInterface(className: String): Boolean = resolveClass(className)?.isInterface == true
+
+    /** 取一个类对应的 Class 对象。 */
+    @JvmStatic
+    fun classObject(className: String): Any =
+        resolveClass(className) ?: throw IllegalArgumentException("找不到类: $className")
+
+    /** 用脚本方法闭包生成某个 Java 接口的代理对象。 */
+    @JvmStatic
+    fun makeProxy(session: Long, id: Long, className: String): Any {
+        val type = resolveClass(className) ?: throw IllegalArgumentException("找不到类: $className")
+        return proxyLambda(LambdaHandle(session, id), type)
+    }
+
+    /** 把脚本 lambda 包装成 Java 函数式接口代理。 */
+    private fun proxyLambda(handle: LambdaHandle, type: Class<*>): Any {
+        val loader = type.classLoader ?: JavaBridge::class.java.classLoader
+        return java.lang.reflect.Proxy.newProxyInstance(loader, arrayOf(type)) { _, method, args ->
+            when (method.name) {
+                "equals" -> handle === args?.getOrNull(0)
+                "hashCode" -> handle.id.hashCode()
+                "toString" -> "lambda"
+                else -> NativeBsh.nativeLambdaCall(
+                    handle.session,
+                    handle.id,
+                    method.name,
+                    args ?: emptyArray()
+                )
+            }
+        }
+    }
+
+    /** 把可迭代对象（数组 / Iterable / Iterator / Enumeration / Map）展开成 Object[]。 */
+    @JvmStatic
+    fun iterate(value: Any?): Array<Any?>? {
+        if (value == null) return null
+        if (value.javaClass.isArray) return boxArray(value)
+        val out = ArrayList<Any?>()
+        when (value) {
+            is Iterable<*> -> for (e in value) out.add(e)
+            is Iterator<*> -> while (value.hasNext()) out.add(value.next())
+            is java.util.Enumeration<*> -> while (value.hasMoreElements()) out.add(value.nextElement())
+            is Map<*, *> -> for (e in value.entries) out.add(e)
+            else -> return null
+        }
+        return out.toTypedArray()
+    }
+
+    @JvmStatic
+    fun setField(target: Any, name: String, value: Any?): Any? {
+        val field = findField(target.javaClass, name)
+            ?: throw IllegalArgumentException("${target.javaClass.name} 没有字段 $name")
+        field.isAccessible = true
+        field.set(target, coerce(value, field.type))
+        return value
+    }
+
+    @JvmStatic
+    fun setStaticField(className: String, name: String, value: Any?): Any? {
+        val cls = resolveClass(className) ?: throw IllegalArgumentException("找不到类: $className")
+        val field = findField(cls, name) ?: throw IllegalArgumentException("$className 没有字段 $name")
+        field.isAccessible = true
+        field.set(null, coerce(value, field.type))
+        return value
+    }
+
+    // ------------------------------------------------------------ 泛型签名
+
+    /** 类的类型参数，编码为 `t:名字|上界1&上界2`。 */
+    @JvmStatic
+    fun typeParams(className: String): Array<String> {
+        val cls = resolveType(className) ?: return emptyArray()
+        return cls.typeParameters.map { encodeTypeParam(it) }.toTypedArray()
+    }
+
+    /** 方法的泛型签名；argTypes 中的空串表示该实参类型未知。 */
+    @JvmStatic
+    fun genericMethod(
+        className: String,
+        methodName: String,
+        argTypes: Array<String>
+    ): Array<String> {
+        val cls = resolveType(className) ?: return emptyArray()
+        val target = if (cls.isArray) Any::class.java else cls
+        val m = findGenericMethod(target, methodName, argTypes) ?: return emptyArray()
+        val out = ArrayList<String>()
+        out.add("r:" + encodeType(m.genericReturnType))
+        for (p in m.genericParameterTypes) out.add("p:" + encodeType(p))
+        for (tp in m.typeParameters) out.add(encodeTypeParam(tp))
+        return out.toTypedArray()
+    }
+
+    /** 构造器的泛型签名。 */
+    @JvmStatic
+    fun genericConstructor(className: String, argTypes: Array<String>): Array<String> {
+        val cls = resolveType(className) ?: return emptyArray()
+        val ctors = cls.declaredConstructors
+        val best = ctors
+            .map { it to scoreParams(it.parameterTypes, it.isVarArgs, argTypes) }
+            .filter { it.second != Int.MIN_VALUE }
+            .maxByOrNull { it.second }
+            ?.first
+            ?: return emptyArray()
+        val out = ArrayList<String>()
+        for (p in best.genericParameterTypes) out.add("p:" + encodeType(p))
+        for (tp in best.typeParameters) out.add(encodeTypeParam(tp))
+        return out.toTypedArray()
+    }
+
+    /** 字段的泛型类型。 */
+    @JvmStatic
+    fun genericField(className: String, fieldName: String): String? {
+        val cls = resolveType(className) ?: return null
+        var c: Class<*>? = cls
+        while (c != null) {
+            try {
+                return encodeType(c.getDeclaredField(fieldName).genericType)
+            } catch (_: NoSuchFieldException) {
+                c = c.superclass
+            }
+        }
+        return try {
+            encodeType(cls.getField(fieldName).genericType)
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    /** `to.isAssignableFrom(from)`，按擦除类型判断。 */
+    @JvmStatic
+    fun isAssignable(from: String, to: String): Boolean {
+        val a = resolveType(from) ?: return false
+        val b = resolveType(to) ?: return false
+        return box(b).isAssignableFrom(box(a))
+    }
+
+    /** `from` 作为 `target` 的超类型时的完整泛型形式。 */
+    @JvmStatic
+    fun supertypeOf(className: String, target: String): String? {
+        val start = resolveType(className) ?: return null
+        val tgt = resolveType(target) ?: return null
+        if (start == tgt) return encodeType(start)
+        return findSuper(start, tgt, emptyMap(), HashSet())
+    }
+
+    private fun findSuper(
+        c: Class<*>,
+        target: Class<*>,
+        map: Map<TypeVariable<*>, String>,
+        seen: MutableSet<Class<*>>
+    ): String? {
+        if (!seen.add(c)) return null
+        val sup = c.genericSuperclass
+        if (sup != null) {
+            val raw = rawOf(sup)
+            if (raw != null) {
+                if (raw == target) return encodeSub(sup, map)
+                findSuper(raw, target, varMap(sup, map), seen)?.let { return it }
+            }
+        }
+        for (i in c.genericInterfaces) {
+            val raw = rawOf(i) ?: continue
+            if (raw == target) return encodeSub(i, map)
+            findSuper(raw, target, varMap(i, map), seen)?.let { return it }
+        }
+        return null
+    }
+
+    private fun rawOf(t: Type): Class<*>? = when (t) {
+        is Class<*> -> t
+        is ParameterizedType -> t.rawType as? Class<*>
+        else -> null
+    }
+
+    /** 把 `t` 的类型参数映射到它在外层上下文中的实际类型（已编码）。 */
+    private fun varMap(
+        t: Type,
+        outer: Map<TypeVariable<*>, String>
+    ): Map<TypeVariable<*>, String> {
+        if (t !is ParameterizedType) return outer
+        val raw = t.rawType as? Class<*> ?: return outer
+        val vars = raw.typeParameters
+        val args = t.actualTypeArguments
+        val m = HashMap<TypeVariable<*>, String>(outer)
+        for (i in vars.indices) {
+            val a = args.getOrNull(i) ?: continue
+            m[vars[i]] = encodeSub(a, outer)
+        }
+        return m
+    }
+
+    private fun encodeTypeParam(tp: TypeVariable<*>): String =
+        "t:" + tp.name + "|" + tp.bounds.joinToString("&") { encodeType(it) }
+
+    private fun encodeType(t: Type): String = encodeSub(t, emptyMap())
+
+    private fun encodeSub(t: Type, map: Map<TypeVariable<*>, String>): String = when (t) {
+        is TypeVariable<*> -> map[t] ?: t.name
+        is Class<*> -> {
+            val comp = t.componentType
+            if (comp != null) encodeSub(comp, map) + "[]" else t.name
+        }
+        is ParameterizedType -> encodeSub(t.rawType, map) +
+            "<" + t.actualTypeArguments.joinToString(",") { encodeSub(it, map) } + ">"
+        is WildcardType -> {
+            val lower = t.lowerBounds.firstOrNull()
+            val upper = t.upperBounds.firstOrNull()
+            when {
+                lower != null -> "? super " + encodeSub(lower, map)
+                upper != null && upper != Any::class.java -> "? extends " + encodeSub(upper, map)
+                else -> "?"
+            }
+        }
+        is GenericArrayType -> encodeSub(t.genericComponentType, map) + "[]"
+        else -> t.typeName
+    }
+
+    private fun resolveType(name: String): Class<*>? {
+        val n = name.trim()
+        if (n.isEmpty()) return null
+        if (n.endsWith("[]")) {
+            val comp = resolveType(n.substring(0, n.length - 2)) ?: return null
+            return java.lang.reflect.Array.newInstance(comp, 0).javaClass
+        }
+        return when (n) {
+            "boolean" -> Boolean::class.javaPrimitiveType
+            "byte" -> Byte::class.javaPrimitiveType
+            "char" -> Char::class.javaPrimitiveType
+            "short" -> Short::class.javaPrimitiveType
+            "int" -> Int::class.javaPrimitiveType
+            "long" -> Long::class.javaPrimitiveType
+            "float" -> Float::class.javaPrimitiveType
+            "double" -> Double::class.javaPrimitiveType
+            "void" -> Void.TYPE
+            else -> resolveClass(n)
+        }
+    }
+
+    private fun collectMethods(cls: Class<*>): List<Method> {
+        val out = LinkedHashMap<String, Method>()
+        var c: Class<*>? = cls
+        while (c != null) {
+            for (m in c.declaredMethods) out.putIfAbsent(methodKey(m), m)
+            c = c.superclass
+        }
+        for (m in cls.methods) out.putIfAbsent(methodKey(m), m)
+        return out.values.toList()
+    }
+
+    private fun methodKey(m: Method): String =
+        m.name + "(" + m.parameterTypes.joinToString(",") { it.name } + ")"
+
+    private fun findGenericMethod(cls: Class<*>, name: String, argTypes: Array<String>): Method? =
+        collectMethods(cls)
+            .filter { it.name == name }
+            .map { it to scoreParams(it.parameterTypes, it.isVarArgs, argTypes) }
+            .filter { it.second != Int.MIN_VALUE }
+            .maxByOrNull { it.second }
+            ?.first
+
+    private fun scoreParams(types: Array<Class<*>>, varargs: Boolean, args: Array<String>): Int {
+        if (!varargs) {
+            if (types.size != args.size) return Int.MIN_VALUE
+            var total = 0
+            for (i in types.indices) total += scoreArgType(types[i], args[i])
+            return total
+        }
+        val fixed = types.size - 1
+        if (args.size < fixed) return Int.MIN_VALUE
+        var total = 0
+        for (i in 0 until fixed) total += scoreArgType(types[i], args[i])
+        val comp = types[fixed].componentType ?: return Int.MIN_VALUE
+        for (i in fixed until args.size) total += scoreArgType(comp, args[i])
+        return total - 1
+    }
+
+    private fun scoreArgType(param: Class<*>, arg: String): Int {
+        if (arg.isEmpty()) return 0
+        val a = resolveType(arg) ?: return 0
+        if (param == a) return 6
+        val p = box(param)
+        if (p.isAssignableFrom(box(a))) return 4
+        if (param == Any::class.java) return 1
+        return -40
+    }
+
+    private fun call(target: Any?, method: Method, args: Array<Any?>): Any? {
+        method.isAccessible = true
+        val real = prepareArgs(method.parameterTypes, method.isVarArgs, args)
+        try {
+            return method.invoke(target, *real)
+        } catch (e: InvocationTargetException) {
+            throw e.targetException
+        } finally {
+            syncArraysBack(method.parameterTypes, args, real)
+        }
+    }
+
+    /** 把 Java 侧原地修改过的数组（如 SecureRandom.nextBytes）写回脚本传入的数组。 */
+    private fun syncArraysBack(types: Array<Class<*>>, args: Array<Any?>, real: Array<Any?>) {
+        for (i in types.indices) {
+            if (!types[i].isArray) continue
+            val src = real.getOrNull(i) ?: continue
+            val dst = args.getOrNull(i) as? Array<Any?> ?: continue
+            if (dst === src) continue
+            val len = minOf(java.lang.reflect.Array.getLength(src), dst.size)
+            for (j in 0 until len) dst[j] = java.lang.reflect.Array.get(src, j)
+        }
+    }
+
+    private fun findMethod(cls: Class<*>, name: String, args: Array<Any?>): Method? {
+        // 候选方法按（类, 方法名, 实参个数）缓存：`cls.methods` / `declaredMethods`
+        // 每次都会重建数组，循环里调用几十万次时开销极高，是 Java 互操作的主要瓶颈。
+        val cached = methodCache.getOrPut(MethodKey(cls, name, args.size)) {
+            val all = ArrayList<Method>(cls.methods.size + 8)
+            all.addAll(cls.methods)
+            all.addAll(cls.declaredMethods)
+            CandidateList(
+                all.asSequence()
+                    .filter {
+                        it.name == name &&
+                            (it.isVarArgs && args.size >= it.parameterCount - 1 ||
+                                it.parameterCount == args.size)
+                    }
+                    .map { Candidate(it, it.parameterTypes, it.isVarArgs) }
+                    .toList()
+            )
+        }
+        // 热循环里几乎总是命中同一个重载（如 `StringBuilder.append` 有 11 个候选）：
+        // 先只验证上次选中的那个，匹配就直接返回，避免每次都把所有候选打分一遍。
+        cached.last?.let { c ->
+            if (scoreArgs(c.types, c.varargs, args) >= 0) return c.method
+        }
+        var best: Candidate? = null
+        var bestScore = -1
+        for (c in cached.items) {
+            val s = scoreArgs(c.types, c.varargs, args)
+            if (s >= 0 && s > bestScore) {
+                bestScore = s
+                best = c
+            }
+        }
+        best?.let { cached.last = it }
+        return best?.method
+    }
+
+    private data class MethodKey(val owner: Class<*>, val name: String, val argc: Int)
+
+    private class CandidateList(val items: List<Candidate>) {
+        /** 上次匹配成功的重载，供热循环快速命中。 */
+        @Volatile
+        var last: Candidate? = null
+    }
+
+    private class Candidate(
+        val method: Method,
+        val types: Array<Class<*>>,
+        val varargs: Boolean
+    )
+
+    /** 把实参按目标形参（含可变参数）整理成可直接 invoke 的数组。 */
+    private fun prepareArgs(
+        types: Array<Class<*>>,
+        varargs: Boolean,
+        args: Array<Any?>
+    ): Array<Any?> {
+        if (!varargs) {
+            return Array(types.size) { i -> coerce(args.getOrNull(i), types[i]) }
+        }
+        val fixed = types.size - 1
+        val out = arrayOfNulls<Any?>(types.size)
+        for (i in 0 until fixed) {
+            out[i] = coerce(args.getOrNull(i), types[i])
+        }
+        val comp = requireNotNull(types[fixed].componentType) { "可变参数类型不是数组" }
+        if (args.size == types.size) {
+            val last = args[fixed]
+            if (last != null && types[fixed].isInstance(last)) {
+                out[fixed] = last
+                return out
+            }
+            // 脚本数组可以摊开成可变参数
+            if (last is Array<*>) {
+                val arr = java.lang.reflect.Array.newInstance(comp, last.size)
+                var ok = true
+                for (i in last.indices) {
+                    val v = last[i]
+                    if (v != null && scoreOne(comp, v) < 0) {
+                        ok = false
+                        break
+                    }
+                    java.lang.reflect.Array.set(arr, i, coerce(v, comp))
+                }
+                if (ok) {
+                    out[fixed] = arr
+                    return out
+                }
+            }
+        }
+        val rest = (args.size - fixed).coerceAtLeast(0)
+        val arr = java.lang.reflect.Array.newInstance(comp, rest)
+        for (i in 0 until rest) {
+            java.lang.reflect.Array.set(arr, i, coerce(args[fixed + i], comp))
+        }
+        out[fixed] = arr
+        return out
+    }
+
+    private fun findField(cls: Class<*>, name: String): Field? {
+        var c: Class<*>? = cls
+        while (c != null) {
+            try {
+                return c.getDeclaredField(name)
+            } catch (_: NoSuchFieldException) {
+                c = c.superclass
+            }
+        }
+        return try {
+            cls.getField(name)
+        } catch (_: NoSuchFieldException) {
+            null
+        }
+    }
+
+    /** 参数匹配打分，-1 表示不兼容。 */
+    private fun scoreArgs(types: Array<Class<*>>, varargs: Boolean, args: Array<Any?>): Int {
+        if (!varargs) {
+            if (types.size != args.size) return -1
+            var total = 0
+            for (i in types.indices) {
+                val s = scoreOne(types[i], args[i])
+                if (s < 0) return -1
+                total += s
+            }
+            return total
+        }
+        val fixed = types.size - 1
+        if (args.size < fixed) return -1
+        var total = 0
+        for (i in 0 until fixed) {
+            val s = scoreOne(types[i], args[i])
+            if (s < 0) return -1
+            total += s
+        }
+        val comp = types[fixed].componentType ?: return -1
+        if (args.size == types.size && types[fixed].isInstance(args[fixed])) {
+            return total + 2
+        }
+        for (i in fixed until args.size) {
+            val s = scoreOne(comp, args[i])
+            if (s < 0) return -1
+            total += s
+        }
+        return total
+    }
+
+    private fun scoreOne(type: Class<*>, arg: Any?): Int {
+        if (arg == null) return if (type.isPrimitive) -1 else 1
+        // 脚本 lambda：只对函数式接口（任意接口）有较高匹配度
+        if (arg is LambdaHandle) {
+            return when {
+                type.isInterface -> 2
+                type == Any::class.java -> 1
+                else -> -1
+            }
+        }
+        if (type.isArray) {
+            if (arg !is Array<*>) return -1
+            val comp = type.componentType ?: return -1
+            for (e in arg) {
+                if (e != null && scoreOne(comp, e) < 0) return -1
+            }
+            return 3
+        }
+        val boxed = box(type)
+        if (boxed.isInstance(arg)) {
+            return if (type.isPrimitive) 4 else 5
+        }
+        if (arg is Number) {
+            return if (boxed == Long::class.javaObjectType ||
+                boxed == Double::class.javaObjectType ||
+                boxed == Float::class.javaObjectType ||
+                boxed == Int::class.javaObjectType ||
+                boxed == Short::class.javaObjectType ||
+                boxed == Byte::class.javaObjectType
+            ) 2 else -1
+        }
+        if (arg is Char && (boxed == String::class.java || type == Char::class.java)) return 2
+        if (type == Any::class.java) return 1
+        if (boxed.isAssignableFrom(arg.javaClass)) return 3
+        return -1
+    }
+
+    private fun box(type: Class<*>): Class<*> = when (type) {
+        Int::class.javaPrimitiveType -> Int::class.javaObjectType
+        Long::class.javaPrimitiveType -> Long::class.javaObjectType
+        Double::class.javaPrimitiveType -> Double::class.javaObjectType
+        Float::class.javaPrimitiveType -> Float::class.javaObjectType
+        Short::class.javaPrimitiveType -> Short::class.javaObjectType
+        Byte::class.javaPrimitiveType -> Byte::class.javaObjectType
+        Boolean::class.javaPrimitiveType -> Boolean::class.javaObjectType
+        Char::class.javaPrimitiveType -> Char::class.javaObjectType
+        else -> type
+    }
+
+    private fun coerce(value: Any?, type: Class<*>): Any? {
+        if (value == null) return null
+        // 脚本 lambda → 接口代理
+        if (value is LambdaHandle) {
+            return if (type.isInterface && !type.isInstance(value)) {
+                proxyLambda(value, type)
+            } else {
+                value
+            }
+        }
+        if (type.isInstance(value)) return value
+        // Object[] → 目标数组（含基本类型数组）逐元素转换
+        if (type.isArray && value is Array<*>) {
+            val comp = type.componentType ?: return value
+            val arr = java.lang.reflect.Array.newInstance(comp, value.size)
+            for (i in value.indices) {
+                java.lang.reflect.Array.set(arr, i, coerce(value[i], comp))
+            }
+            return arr
+        }
+        if (value is Number) {
+            return when (type) {
+                Long::class.javaPrimitiveType, Long::class.javaObjectType -> value.toLong()
+                Int::class.javaPrimitiveType, Int::class.javaObjectType -> value.toInt()
+                Double::class.javaPrimitiveType, Double::class.javaObjectType -> value.toDouble()
+                Float::class.javaPrimitiveType, Float::class.javaObjectType -> value.toFloat()
+                Short::class.javaPrimitiveType, Short::class.javaObjectType -> value.toShort()
+                Byte::class.javaPrimitiveType, Byte::class.javaObjectType -> value.toByte()
+                Char::class.javaPrimitiveType, Char::class.javaObjectType -> value.toInt().toChar()
+                else -> value
+            }
+        }
+        if (value is Char && type == String::class.java) return value.toString()
+        return value
+    }
+
+    private fun resolveClass(name: String): Class<*>? {
+        val cached = classCache[name]
+        if (cached != null) return if (cached === NONE) null else cached as Class<*>
+        val primitive = when (name) {
+            "boolean" -> Boolean::class.javaPrimitiveType
+            "byte" -> Byte::class.javaPrimitiveType
+            "char" -> Char::class.javaPrimitiveType
+            "short" -> Short::class.javaPrimitiveType
+            "int" -> Int::class.javaPrimitiveType
+            "long" -> Long::class.javaPrimitiveType
+            "float" -> Float::class.javaPrimitiveType
+            "double" -> Double::class.javaPrimitiveType
+            "void" -> Void.TYPE
+            else -> null
+        }
+        val found = primitive
+            ?: forNameOrNull(name)
+            ?: forNameOrNull("java.lang.$name")
+            ?: forNameOrNull("java.util.$name")
+            ?: forNameOrNull("java.io.$name")
+        classCache[name] = found ?: NONE
+        return found
+    }
+
+    private fun forNameOrNull(name: String): Class<*>? {
+        try {
+            return Class.forName(name)
+        } catch (_: Throwable) {
+        }
+        // 嵌套类：java.util.Map.Entry -> java.util.Map$Entry
+        val sb = StringBuilder(name)
+        var idx = name.lastIndexOf('.')
+        while (idx > 0) {
+            sb.setCharAt(idx, '$')
+            try {
+                return Class.forName(sb.toString())
+            } catch (_: Throwable) {
+            }
+            idx = name.lastIndexOf('.', idx - 1)
+        }
+        return null
+    }
+}

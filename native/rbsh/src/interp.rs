@@ -1,0 +1,3435 @@
+//! 树遍历解释器。
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use jni::objects::GlobalRef;
+use jni::JNIEnv;
+
+use crate::ast::*;
+use crate::java;
+use crate::parser;
+
+pub struct ScriptInstance {
+    pub class: String,
+    pub fields: HashMap<String, Value>,
+}
+
+pub struct Closure {
+    pub params: Vec<Param>,
+    pub body: LambdaBody,
+    pub captured: Vec<HashMap<String, Value>>,
+    pub this_obj: Option<Value>,
+    pub this_class: Option<String>,
+}
+
+pub struct ClassInfo {
+    pub def: ClassDef,
+    pub statics: HashMap<String, Value>,
+    pub inited: bool,
+}
+
+#[derive(Clone)]
+pub enum Value {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Str(String),
+    Char(char),
+    Obj(GlobalRef),
+    Array(Rc<RefCell<Vec<Value>>>),
+    ScriptObj(Rc<RefCell<ScriptInstance>>),
+    ClassRef(String),
+    Lambda(Rc<Closure>),
+    MethodRef(Box<Value>, String),
+}
+
+impl Value {
+    fn truthy(&self) -> bool {
+        match self {
+            Value::Null => false,
+            Value::Bool(b) => *b,
+            Value::Int(i) => *i != 0,
+            Value::Float(f) => *f != 0.0,
+            Value::Str(s) => !s.is_empty(),
+            Value::Char(c) => *c != '\0',
+            Value::Obj(_)
+            | Value::Array(_)
+            | Value::ScriptObj(_)
+            | Value::ClassRef(_)
+            | Value::Lambda(_)
+            | Value::MethodRef(_, _) => true,
+        }
+    }
+}
+
+enum Flow {
+    Normal,
+    Break(Option<String>),
+    Continue(Option<String>),
+    Return(Value),
+    /// switch 表达式中的 `yield`
+    Yield(Value),
+}
+
+type Rt = Result<Flow, String>;
+
+const MAX_DEPTH: usize = 200;
+
+enum LoopAction {
+    Next,
+    Break,
+    Return(Value),
+    Propagate(Flow),
+}
+
+pub struct Session {
+    host: GlobalRef,
+    scopes: Vec<HashMap<String, Value>>,
+    funcs: HashMap<String, FuncDef>,
+    imports: HashMap<String, String>,
+    wildcards: Vec<String>,
+    static_imports: Vec<(String, Option<String>)>,
+    classes: HashMap<String, ClassInfo>,
+    this_stack: Vec<Value>,
+    class_stack: Vec<String>,
+    last_value: Value,
+    depth: usize,
+    /// 脚本 lambda 注册表：Java 侧回调时按指针 id 查找闭包。
+    lambdas: HashMap<usize, Rc<Closure>>,
+}
+
+// ---------------------------------------------------------------- 基础工具
+
+fn fmt_float(f: f64) -> String {
+    if f.is_nan() {
+        "NaN".to_string()
+    } else if f.is_infinite() {
+        if f > 0.0 {
+            "Infinity".to_string()
+        } else {
+            "-Infinity".to_string()
+        }
+    } else if f.fract() == 0.0 && f.abs() < 1e16 {
+        format!("{:.1}", f)
+    } else {
+        format!("{}", f)
+    }
+}
+
+fn as_int(v: &Value) -> Option<i64> {
+    match v {
+        Value::Int(i) => Some(*i),
+        Value::Float(f) => Some(*f as i64),
+        Value::Bool(b) => Some(if *b { 1 } else { 0 }),
+        Value::Char(c) => Some(*c as i64),
+        _ => None,
+    }
+}
+
+fn as_f64(v: &Value) -> Option<f64> {
+    match v {
+        Value::Int(i) => Some(*i as f64),
+        Value::Float(f) => Some(*f),
+        Value::Char(c) => Some(*c as i64 as f64),
+        _ => None,
+    }
+}
+
+fn int_operand(v: &Value) -> Option<i64> {
+    match v {
+        Value::Int(i) => Some(*i),
+        Value::Char(c) => Some(*c as i64),
+        _ => None,
+    }
+}
+
+fn type_name(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Int(_) => "int",
+        Value::Float(_) => "double",
+        Value::Str(_) => "String",
+        Value::Char(_) => "char",
+        Value::Obj(_) => "Object",
+        Value::Array(_) => "array",
+        Value::ScriptObj(_) => "Object",
+        Value::ClassRef(_) => "Class",
+        Value::Lambda(_) | Value::MethodRef(_, _) => "function",
+    }
+}
+
+/// 把 `a.b.c` 形式的成员链拼成限定名，最左端不是标识符时返回 None。
+fn dotted_path(expr: &Expr) -> Option<String> {
+    match expr {
+        Expr::Var(v) => Some(v.clone()),
+        Expr::Member(inner, name) => Some(format!("{}.{}", dotted_path(inner)?, name)),
+        _ => None,
+    }
+}
+
+/// 限定名/简单名的最左段，用于判断它是不是已绑定变量。
+fn dotted_head(path: &str) -> &str {
+    path.split('.').next().unwrap_or(path)
+}
+
+/// 嵌套类的外围类链：`A$B$C` → `[A$B$C, A$B, A]`。
+fn enclosing_classes(name: &str) -> Vec<String> {
+    let mut out = vec![name.to_string()];
+    let mut cur = name;
+    while let Some(i) = cur.rfind('$') {
+        cur = &cur[..i];
+        out.push(cur.to_string());
+    }
+    out
+}
+
+fn op_name(op: BinOp) -> &'static str {
+    match op {
+        BinOp::Add => "+",
+        BinOp::Sub => "-",
+        BinOp::Mul => "*",
+        BinOp::Div => "/",
+        BinOp::Mod => "%",
+        BinOp::Eq => "==",
+        BinOp::Ne => "!=",
+        BinOp::Lt => "<",
+        BinOp::Gt => ">",
+        BinOp::Le => "<=",
+        BinOp::Ge => ">=",
+        BinOp::And => "&&",
+        BinOp::Or => "||",
+        BinOp::BitAnd => "&",
+        BinOp::BitOr => "|",
+        BinOp::BitXor => "^",
+        BinOp::Shl => "<<",
+        BinOp::Shr => ">>",
+        BinOp::ShrU => ">>>",
+    }
+}
+
+fn display(env: &mut JNIEnv, v: &Value) -> String {
+    match v {
+        Value::Null => "null".to_string(),
+        Value::Bool(b) => b.to_string(),
+        Value::Int(i) => i.to_string(),
+        Value::Float(f) => fmt_float(*f),
+        Value::Str(s) => s.clone(),
+        Value::Char(c) => c.to_string(),
+        Value::Array(items) => {
+            let items = items.borrow();
+            let parts: Vec<String> = items.iter().map(|x| display(env, x)).collect();
+            format!("[{}]", parts.join(", "))
+        }
+        Value::Obj(_) => java::to_string_value(env, v),
+        Value::ScriptObj(rc) => {
+            let (class, name) = {
+                let b = rc.borrow();
+                (
+                    b.class.clone(),
+                    b.fields.get("__name").cloned(),
+                )
+            };
+            match name {
+                Some(Value::Str(s)) => s,
+                _ => format!("{}@{:x}", class, Rc::as_ptr(rc) as usize),
+            }
+        }
+        Value::ClassRef(n) => format!("class {n}"),
+        Value::Lambda(_) => "lambda".to_string(),
+        Value::MethodRef(_, _) => "method ref".to_string(),
+    }
+}
+
+fn eq_values(env: &JNIEnv, l: &Value, r: &Value) -> bool {
+    match (l, r) {
+        (Value::Null, Value::Null) => true,
+        (Value::Null, _) | (_, Value::Null) => false,
+        (Value::Str(a), Value::Str(b)) => a == b,
+        (Value::Char(a), Value::Char(b)) => a == b,
+        (Value::Bool(a), Value::Bool(b)) => a == b,
+        (Value::Obj(a), Value::Obj(b)) => java::same_object(env, a, b),
+        (Value::Array(a), Value::Array(b)) => Rc::ptr_eq(a, b),
+        (Value::ScriptObj(a), Value::ScriptObj(b)) => Rc::ptr_eq(a, b),
+        (Value::Lambda(a), Value::Lambda(b)) => Rc::ptr_eq(a, b),
+        (Value::ClassRef(a), Value::ClassRef(b)) => a == b,
+        (Value::MethodRef(ta, na), Value::MethodRef(tb, nb)) => na == nb && eq_values(env, ta, tb),
+        (Value::Char(_), Value::Str(_)) | (Value::Str(_), Value::Char(_)) => false,
+        (a, b) => match (as_f64(a), as_f64(b)) {
+            (Some(x), Some(y)) => x == y,
+            _ => false,
+        },
+    }
+}
+
+/// Java 风格的字符串哈希，用于 record 的 hashCode。
+fn string_hash(s: &str) -> i64 {
+    let mut h: i32 = 0;
+    for unit in s.encode_utf16() {
+        h = h.wrapping_mul(31).wrapping_add(unit as i32);
+    }
+    h as i64
+}
+
+/// catch 类型匹配：有真实异常对象时用 Java 的 isInstance 语义，
+/// 否则退化为按消息文本匹配（脚本 `throw` 字符串等场景）。
+fn catch_matches(env: &mut JNIEnv, types: &[String], exc: &Value, msg: &str) -> bool {
+    if types.is_empty() {
+        return true;
+    }
+    if matches!(exc, Value::Obj(_)) {
+        return types.iter().any(|t| java::is_instance(env, exc, t));
+    }
+    for t in types {
+        let simple = t.rsplit('.').next().unwrap_or(t.as_str());
+        if matches!(
+            simple,
+            "Throwable" | "Exception" | "RuntimeException" | "Error"
+        ) {
+            return true;
+        }
+        if msg.contains(simple) || msg.contains(t.as_str()) {
+            return true;
+        }
+    }
+    false
+}
+
+/// 从错误文本里取出异常类名与消息，形如 `java.lang.ArithmeticException: / by zero`。
+fn split_exception(msg: &str) -> Option<(&str, &str)> {
+    let (head, rest) = msg.split_once(": ")?;
+    let looks_like_class = head
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '$');
+    if looks_like_class
+        && (head.ends_with("Exception") || head.ends_with("Error") || head.ends_with("Throwable"))
+    {
+        Some((head, rest))
+    } else {
+        None
+    }
+}
+
+/// 没有挂起对象时，按错误文本合成一个异常对象，供 catch 绑定。
+fn synth_throwable(env: &mut JNIEnv, msg: &str) -> Option<Value> {
+    let (class, text) = split_exception(msg).unwrap_or(("java.lang.RuntimeException", msg));
+    let made = java::new_instance(env, class, &[Value::Str(text.to_string())])
+        .ok()
+        .or_else(|| {
+            java::new_instance(env, "java.lang.RuntimeException", &[Value::Str(msg.to_string())])
+                .ok()
+        });
+    // 合成过程中可能又产生内部异常，清掉避免被后续 catch 误用。
+    java::clear_throwable();
+    made
+}
+
+fn arity_ok(nparams: usize, varargs: bool, nargs: usize) -> bool {
+    if varargs {
+        nargs + 1 >= nparams
+    } else {
+        nargs == nparams
+    }
+}
+
+fn bind_params(scope: &mut HashMap<String, Value>, params: &[Param], varargs: bool, args: &[Value]) {
+    if varargs {
+        let fixed = params.len().saturating_sub(1);
+        for (i, p) in params.iter().enumerate() {
+            if i < fixed {
+                scope.insert(p.name.clone(), args.get(i).cloned().unwrap_or(Value::Null));
+            } else {
+                let rest: Vec<Value> = args.iter().skip(fixed).cloned().collect();
+                scope.insert(p.name.clone(), Value::Array(Rc::new(RefCell::new(rest))));
+            }
+        }
+    } else {
+        for (i, p) in params.iter().enumerate() {
+            scope.insert(p.name.clone(), args.get(i).cloned().unwrap_or(Value::Null));
+        }
+    }
+}
+
+fn classify(flow: Flow, label: Option<&str>) -> LoopAction {
+    match flow {
+        Flow::Normal => LoopAction::Next,
+        Flow::Continue(None) => LoopAction::Next,
+        Flow::Continue(Some(l)) => {
+            if Some(l.as_str()) == label {
+                LoopAction::Next
+            } else {
+                LoopAction::Propagate(Flow::Continue(Some(l)))
+            }
+        }
+        Flow::Break(None) => LoopAction::Break,
+        Flow::Break(Some(l)) => {
+            if Some(l.as_str()) == label {
+                LoopAction::Break
+            } else {
+                LoopAction::Propagate(Flow::Break(Some(l)))
+            }
+        }
+        Flow::Return(v) => LoopAction::Return(v),
+        Flow::Yield(v) => LoopAction::Propagate(Flow::Yield(v)),
+    }
+}
+
+fn default_value(elem_type: &str) -> Value {
+    match elem_type {
+        "int" | "long" | "short" | "byte" => Value::Int(0),
+        "float" | "double" => Value::Float(0.0),
+        "boolean" => Value::Bool(false),
+        "char" => Value::Char('\0'),
+        _ => Value::Null,
+    }
+}
+
+fn build_array_dims(lens: &[usize], elem_type: &str) -> Value {
+    let n = lens[0];
+    if lens.len() == 1 {
+        Value::Array(Rc::new(RefCell::new(vec![default_value(elem_type); n])))
+    } else {
+        let mut items = Vec::with_capacity(n);
+        for _ in 0..n {
+            items.push(build_array_dims(&lens[1..], elem_type));
+        }
+        Value::Array(Rc::new(RefCell::new(items)))
+    }
+}
+
+fn arg_str(env: &mut JNIEnv, args: &[Value], i: usize, ctx: &str) -> Result<String, String> {
+    args.get(i)
+        .map(|v| match v {
+            Value::Str(x) => x.clone(),
+            other => display(env, other),
+        })
+        .ok_or_else(|| format!("{ctx} 缺少参数"))
+}
+
+fn arg_int(args: &[Value], i: usize, ctx: &str) -> Result<usize, String> {
+    args.get(i)
+        .and_then(as_int)
+        .map(|n| n.max(0) as usize)
+        .ok_or_else(|| format!("{ctx} 缺少整数参数"))
+}
+
+// ---------------------------------------------------------------- Session
+
+impl Session {
+    pub fn new(host: GlobalRef) -> Session {
+        Session {
+            host,
+            scopes: vec![HashMap::new()],
+            funcs: HashMap::new(),
+            imports: HashMap::new(),
+            wildcards: Vec::new(),
+            static_imports: Vec::new(),
+            classes: HashMap::new(),
+            this_stack: Vec::new(),
+            class_stack: Vec::new(),
+            last_value: Value::Null,
+            depth: 0,
+            lambdas: HashMap::new(),
+        }
+    }
+
+    pub fn host(&self) -> &GlobalRef {
+        &self.host
+    }
+
+    pub fn run(&mut self, env: &mut JNIEnv, src: &str) -> Result<(), String> {
+        // 方法引用与脚本对象注册表按脚本执行周期管理
+        java::clear_method_refs();
+        java::clear_script_objects();
+        let stmts = parser::parse(src)?;
+        // 解析完成后先做泛型类型检查，发现错误则不执行脚本
+        crate::typecheck::check(env, &stmts)?;
+        for s in &stmts {
+            match s {
+                Stmt::Func(f) => {
+                    self.funcs.insert(f.name.clone(), f.clone());
+                }
+                Stmt::Class(def) => {
+                    self.insert_class_tree(def, None);
+                }
+                _ => {}
+            }
+        }
+        // 直接在顶层作用域执行：多次 eval 之间变量与函数都保留
+        let _ = self.exec_list(env, &stmts)?;
+        Ok(())
+    }
+
+    fn enter(&mut self) -> Result<(), String> {
+        self.depth += 1;
+        if self.depth > MAX_DEPTH {
+            self.depth -= 1;
+            return Err("java.lang.StackOverflowError: 调用层级过深".to_string());
+        }
+        Ok(())
+    }
+
+    fn leave(&mut self) {
+        if self.depth > 0 {
+            self.depth -= 1;
+        }
+    }
+
+    // ------------------------------------------------------------ 类表
+
+    /// 把脚本中的类名归一化为类表键（嵌套类为 `Outer$Inner`）。
+    ///
+    /// 依次尝试：精确名、点号转 `$`、当前类上下文中的嵌套类、唯一位于末段的名字。
+    fn script_class_name(&self, name: &str) -> Option<String> {
+        if self.classes.contains_key(name) {
+            return Some(name.to_string());
+        }
+        if name.contains('.') {
+            let dotted = name.replace('.', "$");
+            if self.classes.contains_key(&dotted) {
+                return Some(dotted);
+            }
+        }
+        let simple = name.rsplit('.').next().unwrap_or(name);
+        for enclosing in self.class_stack.iter().rev() {
+            let cand = format!("{enclosing}${simple}");
+            if self.classes.contains_key(&cand) {
+                return Some(cand);
+            }
+        }
+        let suffix = format!("${simple}");
+        let mut hit: Option<&String> = None;
+        for k in self.classes.keys() {
+            if k.ends_with(&suffix) {
+                if hit.is_some() {
+                    return None;
+                }
+                hit = Some(k);
+            }
+        }
+        hit.cloned()
+    }
+
+    /// 递归注册类及其嵌套类型，返回本次涉及的类表键。
+    fn insert_class_tree(&mut self, def: &ClassDef, outer: Option<&str>) -> Vec<String> {
+        let key = match outer {
+            Some(o) => format!("{o}${}", def.name),
+            None => def.name.clone(),
+        };
+        if let Some(info) = self.classes.get_mut(&key) {
+            info.def = def.clone();
+        } else {
+            self.classes.insert(
+                key.clone(),
+                ClassInfo {
+                    def: def.clone(),
+                    statics: HashMap::new(),
+                    inited: false,
+                },
+            );
+        }
+        // 嵌套类型只用限定名登记，简单名通过 script_class_name 归一化查找，
+        // 避免同一类型出现两份 statics。
+        let mut keys = vec![key.clone()];
+        for n in &def.nested {
+            keys.extend(self.insert_class_tree(n, Some(&key)));
+        }
+        keys
+    }
+
+    /// 把父类/接口名改写为归一化后的类表键。
+    fn rewrite_supertypes(&mut self, keys: &[String]) {
+        for key in keys {
+            let (sup, ifaces) = match self.classes.get(key) {
+                Some(i) => (i.def.super_name.clone(), i.def.interfaces.clone()),
+                None => continue,
+            };
+            let new_sup = sup.and_then(|s| self.script_class_name(&s));
+            let new_ifaces: Vec<String> = ifaces
+                .iter()
+                .map(|i| self.script_class_name(i).unwrap_or_else(|| i.clone()))
+                .collect();
+            if let Some(info) = self.classes.get_mut(key) {
+                if new_sup.is_some() {
+                    info.def.super_name = new_sup;
+                }
+                info.def.interfaces = new_ifaces;
+            }
+        }
+    }
+
+    fn class_chain(&self, name: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut seen: Vec<String> = Vec::new();
+        let mut cur = Some(name.to_string());
+        while let Some(c) = cur {
+            if seen.iter().any(|x| x == &c) {
+                break;
+            }
+            seen.push(c.clone());
+            out.push(c.clone());
+            cur = self
+                .classes
+                .get(&c)
+                .and_then(|i| i.def.super_name.clone());
+        }
+        out.reverse();
+        out
+    }
+
+    fn get_static(&self, class: &str, name: &str) -> Option<Value> {
+        let chain = self.class_chain(class);
+        for c in chain.iter().rev() {
+            if let Some(info) = self.classes.get(c) {
+                if let Some(v) = info.statics.get(name) {
+                    return Some(v.clone());
+                }
+            }
+        }
+        None
+    }
+
+    fn set_static(&mut self, class: &str, name: &str, v: Value) -> bool {
+        let chain = self.class_chain(class);
+        for c in chain.iter().rev() {
+            if let Some(info) = self.classes.get_mut(c) {
+                if info.statics.contains_key(name) {
+                    info.statics.insert(name.to_string(), v);
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn put_static(&mut self, class: &str, name: &str, v: Value) {
+        if let Some(info) = self.classes.get_mut(class) {
+            info.statics.insert(name.to_string(), v);
+        }
+    }
+
+    fn find_instance_method(
+        &self,
+        class: &str,
+        name: &str,
+        visited: &mut Vec<String>,
+    ) -> Option<(String, MethodDef)> {
+        // 具体实现优先；抽象声明只作兜底。否则 implements A, B（A 抽象、B 有 default）时
+        // 会命中 A 的抽象声明并抛出 AbstractMethodError，而正确语义是使用 B 的 default。
+        let mut fallback: Option<(String, MethodDef)> = None;
+        if let Some(hit) = self.search_instance_method(class, name, visited, &mut fallback) {
+            return Some(hit);
+        }
+        fallback
+    }
+
+    fn search_instance_method(
+        &self,
+        class: &str,
+        name: &str,
+        visited: &mut Vec<String>,
+        fallback: &mut Option<(String, MethodDef)>,
+    ) -> Option<(String, MethodDef)> {
+        if visited.iter().any(|c| c == class) {
+            return None;
+        }
+        visited.push(class.to_string());
+        let info = self.classes.get(class)?;
+        for m in &info.def.methods {
+            if !m.is_static && m.name == name {
+                if !m.is_abstract {
+                    return Some((class.to_string(), m.clone()));
+                }
+                if fallback.is_none() {
+                    *fallback = Some((class.to_string(), m.clone()));
+                }
+                break;
+            }
+        }
+        if let Some(sup) = &info.def.super_name {
+            if let Some(hit) = self.search_instance_method(sup, name, visited, fallback) {
+                return Some(hit);
+            }
+        }
+        for i in &info.def.interfaces {
+            if let Some(hit) = self.search_instance_method(i, name, visited, fallback) {
+                return Some(hit);
+            }
+        }
+        None
+    }
+
+    fn find_method_owner(&self, class: &str, name: &str) -> Option<(String, MethodDef)> {
+        let mut visited = Vec::new();
+        self.find_instance_method(class, name, &mut visited)
+    }
+
+    fn find_static_method_in(
+        &self,
+        class: &str,
+        name: &str,
+        visited: &mut Vec<String>,
+    ) -> Option<(String, MethodDef)> {
+        if visited.iter().any(|c| c == class) {
+            return None;
+        }
+        visited.push(class.to_string());
+        let info = self.classes.get(class)?;
+        for m in &info.def.methods {
+            if m.is_static && m.name == name {
+                return Some((class.to_string(), m.clone()));
+            }
+        }
+        if let Some(sup) = &info.def.super_name {
+            if let Some(hit) = self.find_static_method_in(sup, name, visited) {
+                return Some(hit);
+            }
+        }
+        for i in &info.def.interfaces {
+            if let Some(hit) = self.find_static_method_in(i, name, visited) {
+                return Some(hit);
+            }
+        }
+        None
+    }
+
+    fn find_static_method(&self, class: &str, name: &str) -> Option<(String, MethodDef)> {
+        let mut visited = Vec::new();
+        self.find_static_method_in(class, name, &mut visited)
+    }
+
+    fn find_ctor(&self, class: &str, args: &[Value]) -> Option<(String, MethodDef)> {
+        let chain = self.class_chain(class);
+        for c in chain.iter().rev() {
+            if let Some(info) = self.classes.get(c) {
+                for m in &info.def.ctors {
+                    if arity_ok(m.params.len(), m.varargs, args.len()) {
+                        return Some((c.clone(), m.clone()));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn script_is_a(&self, class: &str, target: &str) -> bool {
+        let target_simple = target.rsplit('.').next().unwrap_or(target);
+        let mut stack = vec![class.to_string()];
+        let mut seen: Vec<String> = Vec::new();
+        while let Some(c) = stack.pop() {
+            if seen.iter().any(|x| x == &c) {
+                continue;
+            }
+            seen.push(c.clone());
+            let cs = c.rsplit('.').next().unwrap_or(c.as_str());
+            if c == target || cs == target_simple {
+                return true;
+            }
+            if let Some(info) = self.classes.get(&c) {
+                if let Some(s) = &info.def.super_name {
+                    stack.push(s.clone());
+                }
+                for i in &info.def.interfaces {
+                    stack.push(i.clone());
+                }
+            }
+        }
+        false
+    }
+
+    /// 沿继承链判断是否枚举（枚举常量的匿名类体是枚举的子类）。
+    fn is_enum_class(&self, class: &str) -> bool {
+        let mut seen: Vec<String> = Vec::new();
+        let mut cur = Some(class.to_string());
+        while let Some(c) = cur {
+            if seen.iter().any(|x| x == &c) {
+                break;
+            }
+            seen.push(c.clone());
+            match self.classes.get(&c) {
+                Some(i) => {
+                    if i.def.kind == ClassKind::Enum {
+                        return true;
+                    }
+                    cur = i.def.super_name.clone();
+                }
+                None => break,
+            }
+        }
+        false
+    }
+
+    // ------------------------------------------------------------ 类定义
+
+    fn define_class(&mut self, env: &mut JNIEnv, def: &ClassDef) -> Result<(), String> {
+        let keys = self.insert_class_tree(def, None);
+        // 先统一改写父类型，保证静态初始化时的继承链已经是归一化键。
+        self.rewrite_supertypes(&keys);
+        for key in &keys {
+            let inited = self.classes.get(key).map(|i| i.inited).unwrap_or(true);
+            if !inited {
+                self.init_statics(env, key)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn init_statics(&mut self, env: &mut JNIEnv, class: &str) -> Result<(), String> {
+        let def = match self.classes.get(class) {
+            Some(i) => i.def.clone(),
+            None => return Ok(()),
+        };
+        self.class_stack.push(class.to_string());
+        let r = self.init_statics_body(env, class, &def);
+        self.class_stack.pop();
+        if r.is_ok() {
+            if let Some(info) = self.classes.get_mut(class) {
+                info.inited = true;
+            }
+        }
+        r
+    }
+
+    fn init_statics_body(
+        &mut self,
+        env: &mut JNIEnv,
+        class: &str,
+        def: &ClassDef,
+    ) -> Result<(), String> {
+        // 1) 静态字段先占位
+        for f in &def.fields {
+            if f.is_static {
+                self.put_static(class, &f.name, Value::Null);
+            }
+        }
+        // 2) 枚举常量
+        for (i, ec) in def.enum_consts.iter().enumerate() {
+            let mut vals = Vec::with_capacity(ec.args.len());
+            for a in &ec.args {
+                vals.push(self.eval(env, a)?);
+            }
+            // 带匿名类体的常量实例化其合成子类（`Color$1`），否则实例化枚举本身。
+            let target = match &ec.body_class {
+                Some(simple) => format!("{class}${simple}"),
+                None => class.to_string(),
+            };
+            let obj = self.create_instance(env, &target, &vals)?;
+            if let Value::ScriptObj(rc) = &obj {
+                let rc = rc.clone();
+                let mut inst = rc.borrow_mut();
+                inst.fields
+                    .insert("__name".to_string(), Value::Str(ec.name.clone()));
+                inst.fields
+                    .insert("__ordinal".to_string(), Value::Int(i as i64));
+            }
+            self.put_static(class, &ec.name, obj);
+        }
+        // 3) 静态字段初始化
+        for f in &def.fields {
+            if f.is_static {
+                if let Some(e) = &f.init {
+                    let v = self.eval(env, e)?;
+                    self.put_static(class, &f.name, v);
+                }
+            }
+        }
+        // 4) static { ... }
+        if !def.static_init.is_empty() {
+            let _ = self.exec_list(env, &def.static_init)?;
+        }
+        Ok(())
+    }
+
+    // ------------------------------------------------------------ 实例
+
+    fn create_instance(
+        &mut self,
+        env: &mut JNIEnv,
+        name: &str,
+        args: &[Value],
+    ) -> Result<Value, String> {
+        if let Some(key) = self.script_class_name(name) {
+            if self.classes.get(&key).map(|i| i.def.kind) == Some(ClassKind::Interface) {
+                return Err(format!("java.lang.InstantiationError: {key} 是接口"));
+            }
+            let rc = Rc::new(RefCell::new(ScriptInstance {
+                class: key.clone(),
+                fields: HashMap::new(),
+            }));
+            let chain = self.class_chain(&key);
+            for c in &chain {
+                self.init_instance_fields(env, c, &rc)?;
+            }
+            let this = Value::ScriptObj(rc);
+            self.call_ctor_chain(env, &key, &this, args)?;
+            return Ok(this);
+        }
+        let full = self.resolve_class_name(env, name);
+        java::new_instance(env, &full, args)
+    }
+
+    fn init_instance_fields(
+        &mut self,
+        env: &mut JNIEnv,
+        class: &str,
+        inst: &Rc<RefCell<ScriptInstance>>,
+    ) -> Result<(), String> {
+        let fields: Vec<FieldDef> = match self.classes.get(class) {
+            Some(i) => i
+                .def
+                .fields
+                .iter()
+                .filter(|f| !f.is_static)
+                .cloned()
+                .collect(),
+            None => return Ok(()),
+        };
+        {
+            let mut b = inst.borrow_mut();
+            for f in &fields {
+                b.fields.insert(f.name.clone(), Value::Null);
+            }
+        }
+        self.class_stack.push(class.to_string());
+        self.this_stack.push(Value::ScriptObj(inst.clone()));
+        let r = self.init_instance_fields_body(env, &fields, inst);
+        self.this_stack.pop();
+        self.class_stack.pop();
+        r
+    }
+
+    fn init_instance_fields_body(
+        &mut self,
+        env: &mut JNIEnv,
+        fields: &[FieldDef],
+        inst: &Rc<RefCell<ScriptInstance>>,
+    ) -> Result<(), String> {
+        for f in fields {
+            if let Some(e) = &f.init {
+                let v = self.eval(env, e)?;
+                let mut b = inst.borrow_mut();
+                b.fields.insert(f.name.clone(), v);
+            }
+        }
+        Ok(())
+    }
+
+    fn call_ctor_chain(
+        &mut self,
+        env: &mut JNIEnv,
+        class: &str,
+        this: &Value,
+        args: &[Value],
+    ) -> Result<(), String> {
+        if let Some((owner, m)) = self.find_ctor(class, args) {
+            return self.exec_ctor(env, &owner, this, &m, args);
+        }
+        if !args.is_empty() {
+            return Err(format!("{class} 没有匹配的构造器"));
+        }
+        self.invoke_default_ctor(env, class, this)
+    }
+
+    fn invoke_default_ctor(
+        &mut self,
+        env: &mut JNIEnv,
+        class: &str,
+        this: &Value,
+    ) -> Result<(), String> {
+        let mut cur = Some(class.to_string());
+        let mut seen: Vec<String> = Vec::new();
+        while let Some(c) = cur {
+            if seen.iter().any(|x| x == &c) {
+                break;
+            }
+            seen.push(c.clone());
+            let def = match self.classes.get(&c) {
+                Some(i) => i.def.clone(),
+                None => break,
+            };
+            if let Some(m) = def.ctors.iter().find(|m| m.params.is_empty()) {
+                let m = m.clone();
+                return self.exec_ctor(env, &c, this, &m, &[]);
+            }
+            cur = def.super_name;
+        }
+        Ok(())
+    }
+
+    fn exec_ctor(
+        &mut self,
+        env: &mut JNIEnv,
+        owner: &str,
+        this: &Value,
+        m: &MethodDef,
+        args: &[Value],
+    ) -> Result<(), String> {
+        self.enter()?;
+        let mut scope = HashMap::new();
+        bind_params(&mut scope, &m.params, m.varargs, args);
+        self.scopes.push(scope);
+        self.this_stack.push(this.clone());
+        self.class_stack.push(owner.to_string());
+        let r = self.exec_ctor_body(env, owner, this, &m.body);
+        self.class_stack.pop();
+        self.this_stack.pop();
+        self.scopes.pop();
+        self.leave();
+        match r? {
+            Flow::Normal | Flow::Return(_) => Ok(()),
+            _ => Err("构造器中不能使用 break/continue".to_string()),
+        }
+    }
+
+    fn exec_ctor_body(
+        &mut self,
+        env: &mut JNIEnv,
+        owner: &str,
+        this: &Value,
+        body: &[Stmt],
+    ) -> Rt {
+        if let Some(Stmt::Expr(Expr::Call(callee, args))) = body.first() {
+            match callee.as_ref() {
+                Expr::This => {
+                    let vals = self.eval_args(env, args)?;
+                    match self.find_ctor(owner, &vals) {
+                        Some((o, m)) => self.exec_ctor(env, &o, this, &m, &vals)?,
+                        None => {
+                            if vals.is_empty() {
+                                self.invoke_default_ctor(env, owner, this)?;
+                            } else {
+                                return Err(format!("{owner} 没有匹配的构造器"));
+                            }
+                        }
+                    }
+                    return self.exec_list(env, &body[1..]);
+                }
+                Expr::Super => {
+                    let vals = self.eval_args(env, args)?;
+                    let sup = self
+                        .classes
+                        .get(owner)
+                        .and_then(|i| i.def.super_name.clone());
+                    if let Some(sup) = sup {
+                        match self.find_ctor(&sup, &vals) {
+                            Some((o, m)) => self.exec_ctor(env, &o, this, &m, &vals)?,
+                            None => {
+                                if vals.is_empty() {
+                                    self.invoke_default_ctor(env, &sup, this)?;
+                                } else {
+                                    return Err(format!("{sup} 没有匹配的构造器"));
+                                }
+                            }
+                        }
+                    }
+                    return self.exec_list(env, &body[1..]);
+                }
+                _ => {}
+            }
+        }
+        // 隐式父类无参构造
+        if let Some(sup) = self
+            .classes
+            .get(owner)
+            .and_then(|i| i.def.super_name.clone())
+        {
+            if self.classes.contains_key(&sup) {
+                self.invoke_default_ctor(env, &sup, this)?;
+            }
+        }
+        self.exec_list(env, body)
+    }
+
+    // ------------------------------------------------------------ 方法
+
+    fn exec_method(
+        &mut self,
+        env: &mut JNIEnv,
+        owner: &str,
+        this: &Value,
+        m: &MethodDef,
+        args: &[Value],
+    ) -> Result<Value, String> {
+        if m.is_abstract {
+            return Err(format!(
+                "java.lang.AbstractMethodError: {owner}.{}",
+                m.name
+            ));
+        }
+        self.enter()?;
+        let mut scope = HashMap::new();
+        bind_params(&mut scope, &m.params, m.varargs, args);
+        self.scopes.push(scope);
+        self.this_stack.push(this.clone());
+        self.class_stack.push(owner.to_string());
+        let r = self.exec_list(env, &m.body);
+        self.class_stack.pop();
+        self.this_stack.pop();
+        self.scopes.pop();
+        self.leave();
+        match r? {
+            Flow::Return(v) => Ok(v),
+            Flow::Normal => Ok(Value::Null),
+            Flow::Break(_) | Flow::Continue(_) => {
+                Err("方法中不能使用 break/continue".to_string())
+            }
+            Flow::Yield(_) => Err("yield 只能在 switch 表达式中使用".to_string()),
+        }
+    }
+
+    fn exec_static_method(
+        &mut self,
+        env: &mut JNIEnv,
+        owner: &str,
+        m: &MethodDef,
+        args: &[Value],
+    ) -> Result<Value, String> {
+        self.enter()?;
+        let mut scope = HashMap::new();
+        bind_params(&mut scope, &m.params, m.varargs, args);
+        self.scopes.push(scope);
+        self.class_stack.push(owner.to_string());
+        let r = self.exec_list(env, &m.body);
+        self.class_stack.pop();
+        self.scopes.pop();
+        self.leave();
+        match r? {
+            Flow::Return(v) => Ok(v),
+            Flow::Normal => Ok(Value::Null),
+            Flow::Break(_) | Flow::Continue(_) => {
+                Err("方法中不能使用 break/continue".to_string())
+            }
+            Flow::Yield(_) => Err("yield 只能在 switch 表达式中使用".to_string()),
+        }
+    }
+
+    fn exec_func(
+        &mut self,
+        env: &mut JNIEnv,
+        f: &FuncDef,
+        args: &[Value],
+    ) -> Result<Value, String> {
+        self.enter()?;
+        let mut scope = HashMap::new();
+        bind_params(&mut scope, &f.params, f.varargs, args);
+        self.scopes.push(scope);
+        let r = self.exec_list(env, &f.body);
+        self.scopes.pop();
+        self.leave();
+        match r? {
+            Flow::Return(v) => Ok(v),
+            Flow::Normal => Ok(Value::Null),
+            Flow::Break(_) | Flow::Continue(_) => {
+                Err("函数中不能使用 break/continue".to_string())
+            }
+            Flow::Yield(_) => Err("yield 只能在 switch 表达式中使用".to_string()),
+        }
+    }
+
+    fn instance_string(&mut self, env: &mut JNIEnv, inst: &Rc<RefCell<ScriptInstance>>) -> String {
+        let (class, name_field) = {
+            let b = inst.borrow();
+            (b.class.clone(), b.fields.get("__name").cloned())
+        };
+        if let Some((owner, m)) = self.find_method_owner(&class, "toString") {
+            if m.params.is_empty() {
+                let this = Value::ScriptObj(inst.clone());
+                if let Ok(v) = self.exec_method(env, &owner, &this, &m, &[]) {
+                    return display(env, &v);
+                }
+            }
+        }
+        if self.class_is_record(&class) {
+            let comps = self.record_components(&class);
+            return self.record_string(env, inst, &comps);
+        }
+        if let Some(Value::Str(s)) = name_field {
+            return s;
+        }
+        format!("{}@{:x}", class, Rc::as_ptr(inst) as usize)
+    }
+
+    fn class_is_record(&self, class: &str) -> bool {
+        self.classes
+            .get(class)
+            .map(|i| i.def.is_record)
+            .unwrap_or(false)
+    }
+
+    fn record_components(&self, class: &str) -> Vec<String> {
+        self.classes
+            .get(class)
+            .map(|i| i.def.components.clone())
+            .unwrap_or_default()
+    }
+
+    /// record 的内建 toString：`Name[a=1, b=2]`
+    fn record_string(
+        &mut self,
+        env: &mut JNIEnv,
+        inst: &Rc<RefCell<ScriptInstance>>,
+        comps: &[String],
+    ) -> String {
+        let class = inst.borrow().class.clone();
+        let mut parts = Vec::with_capacity(comps.len());
+        for c in comps {
+            let v = inst
+                .borrow()
+                .fields
+                .get(c)
+                .cloned()
+                .unwrap_or(Value::Null);
+            parts.push(format!("{}={}", c, self.stringify(env, &v)));
+        }
+        format!("{}[{}]", class, parts.join(", "))
+    }
+
+    fn record_hash(
+        &mut self,
+        env: &mut JNIEnv,
+        inst: &Rc<RefCell<ScriptInstance>>,
+        comps: &[String],
+    ) -> i64 {
+        let mut h: i64 = 0;
+        for c in comps {
+            let v = inst
+                .borrow()
+                .fields
+                .get(c)
+                .cloned()
+                .unwrap_or(Value::Null);
+            let hv = match &v {
+                Value::Null => 0,
+                Value::Bool(b) => {
+                    if *b {
+                        1231
+                    } else {
+                        1237
+                    }
+                }
+                Value::Int(i) => *i,
+                Value::Char(ch) => *ch as i64,
+                Value::Float(f) => f.to_bits() as i64,
+                Value::Str(s) => string_hash(s),
+                other => string_hash(&self.stringify(env, other)),
+            };
+            h = h.wrapping_mul(31).wrapping_add(hv);
+        }
+        h
+    }
+
+    fn call_static_script(
+        &mut self,
+        env: &mut JNIEnv,
+        class_name: &str,
+        method: &str,
+        vals: &[Value],
+    ) -> Result<Option<Value>, String> {
+        let key = match self.script_class_name(class_name) {
+            Some(k) => k,
+            None => return Ok(None),
+        };
+        let class = key.as_str();
+        if let Some((owner, m)) = self.find_static_method(class, method) {
+            let v = self.exec_static_method(env, &owner, &m, vals)?;
+            return Ok(Some(v));
+        }
+        if self.is_enum_class(class) {
+            match method {
+                "values" => {
+                    let names: Vec<String> = self
+                        .classes
+                        .get(class)
+                        .map(|i| i.def.enum_consts.iter().map(|e| e.name.clone()).collect())
+                        .unwrap_or_default();
+                    let mut out = Vec::with_capacity(names.len());
+                    for n in names {
+                        if let Some(v) = self.get_static(class, &n) {
+                            out.push(v);
+                        }
+                    }
+                    return Ok(Some(Value::Array(Rc::new(RefCell::new(out)))));
+                }
+                "valueOf" => {
+                    let want = match vals.first() {
+                        Some(Value::Str(s)) => s.clone(),
+                        Some(other) => display(env, other),
+                        None => return Ok(Some(Value::Null)),
+                    };
+                    let names: Vec<String> = self
+                        .classes
+                        .get(class)
+                        .map(|i| i.def.enum_consts.iter().map(|e| e.name.clone()).collect())
+                        .unwrap_or_default();
+                    for n in names {
+                        if n == want {
+                            if let Some(v) = self.get_static(class, &n) {
+                                return Ok(Some(v));
+                            }
+                        }
+                    }
+                    return Ok(Some(Value::Null));
+                }
+                _ => {}
+            }
+        }
+        Ok(None)
+    }
+
+    fn call_closure(
+        &mut self,
+        env: &mut JNIEnv,
+        c: &Rc<Closure>,
+        vals: &[Value],
+    ) -> Result<Value, String> {
+        self.enter()?;
+        let mut scope = HashMap::new();
+        bind_params(&mut scope, &c.params, false, vals);
+        let saved_scopes = std::mem::replace(&mut self.scopes, c.captured.clone());
+        let saved_this = std::mem::replace(
+            &mut self.this_stack,
+            match &c.this_obj {
+                Some(v) => vec![v.clone()],
+                None => Vec::new(),
+            },
+        );
+        let saved_class = std::mem::replace(
+            &mut self.class_stack,
+            match &c.this_class {
+                Some(v) => vec![v.clone()],
+                None => Vec::new(),
+            },
+        );
+        self.scopes.push(scope);
+        let r: Result<Value, String> = match &c.body {
+            LambdaBody::Expr(e) => self.eval(env, e),
+            LambdaBody::Block(b) => match self.exec_list(env, b) {
+                Ok(Flow::Return(v)) => Ok(v),
+                Ok(_) => Ok(Value::Null),
+                Err(e) => Err(e),
+            },
+        };
+        self.scopes.pop();
+        self.scopes = saved_scopes;
+        self.this_stack = saved_this;
+        self.class_stack = saved_class;
+        self.leave();
+        r
+    }
+
+    /// 供 JNI 回调：按注册 id 调用脚本 lambda。
+    pub fn call_lambda_by_id(
+        &mut self,
+        env: &mut JNIEnv,
+        id: usize,
+        vals: &[Value],
+    ) -> Result<Value, String> {
+        let c = self
+            .lambdas
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| "lambda 已失效".to_string())?;
+        self.call_closure(env, &c, vals)
+    }
+
+    /// 供 JNI 回调：按负 id 调用方法引用（`String::toUpperCase` 等）。
+    pub fn call_method_ref_by_id(
+        &mut self,
+        env: &mut JNIEnv,
+        id: i64,
+        vals: &[Value],
+    ) -> Result<Value, String> {
+        let (target, name) =
+            java::method_ref_by_id(id).ok_or_else(|| "方法引用已失效".to_string())?;
+        self.call_method_ref(env, &target, &name, vals)
+    }
+
+    /// 调用一个方法引用。
+    ///
+    /// 目标为 `ClassRef` 时可能是静态方法（`Integer::parseInt`），
+    /// 也可能是无限定的实例方法（`String::toUpperCase`，首参为接收者）。
+    fn call_method_ref(
+        &mut self,
+        env: &mut JNIEnv,
+        target: &Value,
+        name: &str,
+        vals: &[Value],
+    ) -> Result<Value, String> {
+        if let Value::ClassRef(c) = target {
+            let c = c.clone();
+            if let Some(v) = self.call_static_script(env, &c, name, vals)? {
+                return Ok(v);
+            }
+            let full = self.resolve_class_name(env, &c);
+            if java::has_static_method(env, &full, name, vals) {
+                return java::call_static(env, &full, name, vals);
+            }
+            // 无限定实例方法引用：第一个实参是接收者
+            if let Some((first, rest)) = vals.split_first() {
+                return self.invoke_value_method(env, first, name, rest);
+            }
+            return java::call_static(env, &full, name, vals);
+        }
+        self.invoke_value_method(env, target, name, vals)
+    }
+
+    fn call_value(
+        &mut self,
+        env: &mut JNIEnv,
+        v: &Value,
+        vals: &[Value],
+    ) -> Result<Value, String> {
+        match v {
+            Value::Lambda(c) => {
+                let c = c.clone();
+                self.call_closure(env, &c, vals)
+            }
+            Value::MethodRef(target, name) => {
+                let t = target.as_ref().clone();
+                let n = name.clone();
+                self.call_method_ref(env, &t, &n, vals)
+            }
+            _ => Err("值不可调用".to_string()),
+        }
+    }
+
+    // ------------------------------------------------------------ 语句
+
+    fn exec_list(&mut self, env: &mut JNIEnv, stmts: &[Stmt]) -> Rt {
+        for s in stmts {
+            match self.exec_stmt(env, s)? {
+                Flow::Normal => {}
+                other => return Ok(other),
+            }
+        }
+        Ok(Flow::Normal)
+    }
+
+    fn exec_block(&mut self, env: &mut JNIEnv, stmts: &[Stmt]) -> Rt {
+        self.scopes.push(HashMap::new());
+        let r = self.exec_list(env, stmts);
+        self.scopes.pop();
+        r
+    }
+
+    fn declare_last(&mut self, name: &str, v: Value) {
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.insert(name.to_string(), v);
+        }
+    }
+
+    fn exec_stmt(&mut self, env: &mut JNIEnv, stmt: &Stmt) -> Rt {
+        match stmt {
+            Stmt::Expr(e) => {
+                let v = self.eval(env, e)?;
+                self.last_value = v;
+                Ok(Flow::Normal)
+            }
+            Stmt::Decl(items) => {
+                for item in items {
+                    let v = match &item.init {
+                        Some(e) => self.eval(env, e)?,
+                        None => Value::Null,
+                    };
+                    self.declare_last(&item.name, v);
+                }
+                Ok(Flow::Normal)
+            }
+            Stmt::Block(b) => self.exec_block(env, b),
+            Stmt::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                if self.eval(env, cond)?.truthy() {
+                    self.exec_stmt(env, then_branch)
+                } else if let Some(e) = else_branch {
+                    self.exec_stmt(env, e)
+                } else {
+                    Ok(Flow::Normal)
+                }
+            }
+            Stmt::While { cond, body } => self.exec_while(env, cond, body, None),
+            Stmt::DoWhile { body, cond } => self.exec_do_while(env, body, cond, None),
+            Stmt::For {
+                init,
+                cond,
+                update,
+                body,
+            } => {
+                self.scopes.push(HashMap::new());
+                let r = self.exec_for(env, init, cond, update, body, None);
+                self.scopes.pop();
+                r
+            }
+            Stmt::ForEach {
+                ty: _,
+                name,
+                iter,
+                body,
+            } => self.exec_for_each(env, name, iter, body, None),
+            Stmt::Return(e) => {
+                let v = match e {
+                    Some(x) => self.eval(env, x)?,
+                    None => Value::Null,
+                };
+                Ok(Flow::Return(v))
+            }
+            Stmt::Break(l) => Ok(Flow::Break(l.clone())),
+            Stmt::Continue(l) => Ok(Flow::Continue(l.clone())),
+            Stmt::Yield(e) => {
+                let v = match e {
+                    Some(x) => self.eval(env, x)?,
+                    None => Value::Null,
+                };
+                Ok(Flow::Yield(v))
+            }
+            Stmt::Try {
+                resources,
+                body,
+                catches,
+                finally,
+            } => self.exec_try(env, resources, body, catches, finally),
+            Stmt::Throw(e) => {
+                let v = self.eval(env, e)?;
+                // 保留异常对象，让 catch 绑定真实 Throwable。
+                java::keep_throwable(&v);
+                Err(self.stringify(env, &v))
+            }
+            Stmt::Assert { cond, message } => {
+                let ok = self.eval(env, cond)?.truthy();
+                if ok {
+                    return Ok(Flow::Normal);
+                }
+                // message 只在断言失败时求值（Java 语义）。
+                let msg = match message {
+                    Some(e) => {
+                        let v = self.eval(env, e)?;
+                        let s = self.stringify(env, &v);
+                        format!("java.lang.AssertionError: {s}")
+                    }
+                    None => "java.lang.AssertionError".to_string(),
+                };
+                Err(msg)
+            }
+            Stmt::Switch { subject, sections } => self.exec_switch(env, subject, sections, None),
+            Stmt::Func(f) => {
+                self.funcs.insert(f.name.clone(), f.clone());
+                Ok(Flow::Normal)
+            }
+            Stmt::Import { name, is_static } => {
+                self.do_import(name, *is_static);
+                Ok(Flow::Normal)
+            }
+            Stmt::Class(def) => {
+                self.define_class(env, def)?;
+                Ok(Flow::Normal)
+            }
+            Stmt::Labeled { label, body } => match body.as_ref() {
+                Stmt::While { cond, body } => self.exec_while(env, cond, body, Some(label)),
+                Stmt::DoWhile { body, cond } => {
+                    self.exec_do_while(env, body, cond, Some(label))
+                }
+                Stmt::For {
+                    init,
+                    cond,
+                    update,
+                    body,
+                } => {
+                    self.scopes.push(HashMap::new());
+                    let r = self.exec_for(env, init, cond, update, body, Some(label));
+                    self.scopes.pop();
+                    r
+                }
+                Stmt::ForEach {
+                    ty: _,
+                    name,
+                    iter,
+                    body,
+                } => self.exec_for_each(env, name, iter, body, Some(label)),
+                Stmt::Switch { subject, sections } => {
+                    self.exec_switch(env, subject, sections, Some(label))
+                }
+                other => match self.exec_stmt(env, other)? {
+                    Flow::Break(Some(l)) if l == *label => Ok(Flow::Normal),
+                    Flow::Break(None) => Ok(Flow::Normal),
+                    f => Ok(f),
+                },
+            },
+        }
+    }
+
+    fn do_import(&mut self, name: &str, is_static: bool) {
+        if !is_static {
+            if let Some(pkg) = name.strip_suffix(".*") {
+                if !self.wildcards.iter().any(|w| w == pkg) {
+                    self.wildcards.push(pkg.to_string());
+                }
+            } else {
+                let simple = name.rsplit('.').next().unwrap_or(name);
+                self.imports.insert(simple.to_string(), name.to_string());
+            }
+            return;
+        }
+        if let Some(cls) = name.strip_suffix(".*") {
+            self.static_imports.push((cls.to_string(), None));
+        } else {
+            let mut parts: Vec<&str> = name.rsplitn(2, '.').collect();
+            parts.reverse();
+            let (cls, member) = if parts.len() == 2 {
+                (parts[0].to_string(), Some(parts[1].to_string()))
+            } else {
+                (name.to_string(), None)
+            };
+            self.static_imports.push((cls, member));
+        }
+    }
+
+    fn exec_while(
+        &mut self,
+        env: &mut JNIEnv,
+        cond: &Expr,
+        body: &Stmt,
+        label: Option<&str>,
+    ) -> Rt {
+        loop {
+            if !self.eval(env, cond)?.truthy() {
+                break;
+            }
+            match classify(self.exec_stmt(env, body)?, label) {
+                LoopAction::Next => {}
+                LoopAction::Break => return Ok(Flow::Normal),
+                LoopAction::Return(v) => return Ok(Flow::Return(v)),
+                LoopAction::Propagate(f) => return Ok(f),
+            }
+        }
+        Ok(Flow::Normal)
+    }
+
+    fn exec_do_while(
+        &mut self,
+        env: &mut JNIEnv,
+        body: &Stmt,
+        cond: &Expr,
+        label: Option<&str>,
+    ) -> Rt {
+        loop {
+            match classify(self.exec_stmt(env, body)?, label) {
+                LoopAction::Next => {}
+                LoopAction::Break => return Ok(Flow::Normal),
+                LoopAction::Return(v) => return Ok(Flow::Return(v)),
+                LoopAction::Propagate(f) => return Ok(f),
+            }
+            if !self.eval(env, cond)?.truthy() {
+                break;
+            }
+        }
+        Ok(Flow::Normal)
+    }
+
+    fn exec_for(
+        &mut self,
+        env: &mut JNIEnv,
+        init: &Option<Box<Stmt>>,
+        cond: &Option<Expr>,
+        update: &Option<Expr>,
+        body: &Stmt,
+        label: Option<&str>,
+    ) -> Rt {
+        if let Some(i) = init {
+            match self.exec_stmt(env, i)? {
+                Flow::Normal => {}
+                other => return Ok(other),
+            }
+        }
+        loop {
+            if let Some(c) = cond {
+                if !self.eval(env, c)?.truthy() {
+                    break;
+                }
+            }
+            match classify(self.exec_stmt(env, body)?, label) {
+                LoopAction::Next => {}
+                LoopAction::Break => return Ok(Flow::Normal),
+                LoopAction::Return(v) => return Ok(Flow::Return(v)),
+                LoopAction::Propagate(f) => return Ok(f),
+            }
+            if let Some(u) = update {
+                self.eval(env, u)?;
+            }
+        }
+        Ok(Flow::Normal)
+    }
+
+    fn exec_for_each(
+        &mut self,
+        env: &mut JNIEnv,
+        name: &str,
+        iter: &Expr,
+        body: &Stmt,
+        label: Option<&str>,
+    ) -> Rt {
+        let it = self.eval(env, iter)?;
+        let items: Vec<Value> = match &it {
+            Value::Array(a) => {
+                let a = a.borrow().clone();
+                a
+            }
+            Value::Str(s) => s.chars().map(Value::Char).collect(),
+            Value::Null => {
+                return Err("java.lang.NullPointerException: 不能遍历 null".to_string());
+            }
+            other => java::iterate(env, other)?,
+        };
+        for item in items {
+            self.scopes.push(HashMap::new());
+            self.declare_last(name, item);
+            let r = self.exec_stmt(env, body);
+            self.scopes.pop();
+            match classify(r?, label) {
+                LoopAction::Next => {}
+                LoopAction::Break => return Ok(Flow::Normal),
+                LoopAction::Return(v) => return Ok(Flow::Return(v)),
+                LoopAction::Propagate(f) => return Ok(f),
+            }
+        }
+        Ok(Flow::Normal)
+    }
+
+    fn exec_try(
+        &mut self,
+        env: &mut JNIEnv,
+        resources: &[Resource],
+        body: &Stmt,
+        catches: &[Catch],
+        finally: &Option<Box<Stmt>>,
+    ) -> Rt {
+        // 新的 try 是新的异常上下文，先清掉外层遗留的异常对象。
+        java::clear_throwable();
+        self.scopes.push(HashMap::new());
+        let mut declared: Vec<Value> = Vec::new();
+        let mut result: Rt = Ok(Flow::Normal);
+        for r in resources {
+            match self.eval(env, &r.init) {
+                Ok(v) => {
+                    self.declare_last(&r.name, v.clone());
+                    declared.push(v);
+                }
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
+            }
+        }
+        if result.is_ok() {
+            result = self.exec_stmt(env, body);
+        }
+        // 逆序关闭资源：body 已失败时 close 异常被压制，否则成为新的异常。
+        let pending = if result.is_err() {
+            java::take_throwable()
+        } else {
+            None
+        };
+        let mut close_err: Option<String> = None;
+        for v in declared.iter().rev() {
+            if let Err(e) = self.invoke_value_method(env, v, "close", &[]) {
+                if close_err.is_none() {
+                    close_err = Some(e);
+                }
+            }
+        }
+        if result.is_err() {
+            // body 已失败：close 的异常被压制，恢复 body 的异常对象。
+            java::clear_throwable();
+            if let Some(g) = pending {
+                java::put_throwable(g);
+            }
+        } else if close_err.is_none() {
+            // body 与 close 都正常，清掉可能残留的异常对象。
+            java::clear_throwable();
+        }
+        if result.is_ok() {
+            if let Some(e) = close_err {
+                result = Err(e);
+            }
+        }
+        if let Err(msg) = &result {
+            let msg = msg.clone();
+            // 优先绑定真实的挂起异常对象，缺失时按消息合成一个。
+            let exc = match java::take_throwable() {
+                Some(g) => Value::Obj(g),
+                None => synth_throwable(env, &msg).unwrap_or_else(|| Value::Str(msg.clone())),
+            };
+            for c in catches {
+                if catch_matches(env, &c.types, &exc, &msg) {
+                    self.scopes.push(HashMap::new());
+                    if !c.var.is_empty() {
+                        self.declare_last(&c.var, exc.clone());
+                    }
+                    let r = self.exec_list(env, &c.body);
+                    self.scopes.pop();
+                    result = r;
+                    break;
+                }
+            }
+        }
+        if let Some(f) = finally {
+            let fr = self.exec_stmt(env, f);
+            match fr {
+                Ok(Flow::Normal) => {}
+                other => {
+                    self.scopes.pop();
+                    return other;
+                }
+            }
+        }
+        self.scopes.pop();
+        result
+    }
+
+    fn exec_switch(
+        &mut self,
+        env: &mut JNIEnv,
+        subject: &Expr,
+        sections: &[SwitchSection],
+        label: Option<&str>,
+    ) -> Rt {
+        let subj = self.eval(env, subject)?;
+        let (start, default_idx, bindings) = self.match_switch(env, &subj, sections)?;
+        let mut i = match start.or(default_idx) {
+            Some(i) => i,
+            None => return Ok(Flow::Normal),
+        };
+        self.scopes.push(bindings);
+        let mut result = Ok(Flow::Normal);
+        while i < sections.len() {
+            let (body, arrow) = match &sections[i] {
+                SwitchSection::Case { body, arrow, .. } => (body, *arrow),
+                SwitchSection::Default { body, arrow } => (body, *arrow),
+            };
+            match self.exec_list(env, body) {
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
+                Ok(Flow::Normal) => {
+                    // 箭头段不穿透；冒号段继续向下执行
+                    if arrow {
+                        break;
+                    }
+                }
+                Ok(Flow::Break(None)) => break,
+                Ok(Flow::Break(Some(l))) if Some(l.as_str()) == label => break,
+                Ok(other) => {
+                    result = Ok(other);
+                    break;
+                }
+            }
+            i += 1;
+        }
+        self.scopes.pop();
+        result
+    }
+
+    /// 找出 switch 的起始段、default 段下标以及模式绑定。
+    fn match_switch(
+        &mut self,
+        env: &mut JNIEnv,
+        subj: &Value,
+        sections: &[SwitchSection],
+    ) -> Result<(Option<usize>, Option<usize>, HashMap<String, Value>), String> {
+        let mut default_idx: Option<usize> = None;
+        for (i, sec) in sections.iter().enumerate() {
+            match sec {
+                SwitchSection::Case { labels, guard, .. } => {
+                    for l in labels {
+                        let mut bindings = HashMap::new();
+                        let matched = match l {
+                            SwitchLabel::Expr(e) => {
+                                // 枚举 switch 允许省略类名：`case RED:`。
+                                // 变量解析不到时，回退到 subject 所属脚本类的静态常量。
+                                let lv = if let (Expr::Var(n), Value::ScriptObj(rc)) = (e, subj) {
+                                    if self.lookup_opt(n).is_some() {
+                                        self.eval(env, e)?
+                                    } else {
+                                        let cls = rc.borrow().class.clone();
+                                        match self.get_static(&cls, n) {
+                                            Some(v) => v,
+                                            None => self.eval(env, e)?,
+                                        }
+                                    }
+                                } else {
+                                    self.eval(env, e)?
+                                };
+                                eq_values(&*env, subj, &lv)
+                            }
+                            SwitchLabel::Null => matches!(subj, Value::Null),
+                            SwitchLabel::NullDefault => {
+                                // null 时匹配本段；其余值作为 default 兜底。
+                                if matches!(subj, Value::Null) {
+                                    true
+                                } else {
+                                    if default_idx.is_none() {
+                                        default_idx = Some(i);
+                                    }
+                                    false
+                                }
+                            }
+                            SwitchLabel::Pattern(p) => {
+                                self.match_pattern(env, subj, p, &mut bindings)?
+                            }
+                        };
+                        if !matched {
+                            continue;
+                        }
+                        if let Some(g) = guard {
+                            if !self.guard_ok(env, g, &bindings)? {
+                                continue;
+                            }
+                        }
+                        return Ok((Some(i), default_idx, bindings));
+                    }
+                }
+                SwitchSection::Default { .. } => default_idx = Some(i),
+            }
+        }
+        Ok((None, default_idx, HashMap::new()))
+    }
+
+    /// 在绑定的临时作用域中求值 `when` 守卫。
+    fn guard_ok(
+        &mut self,
+        env: &mut JNIEnv,
+        guard: &Expr,
+        bindings: &HashMap<String, Value>,
+    ) -> Result<bool, String> {
+        self.scopes.push(bindings.clone());
+        let r = self.eval(env, guard);
+        self.scopes.pop();
+        Ok(r?.truthy())
+    }
+
+    /// 尝试用模式匹配一个值，成功时填充绑定。
+    fn match_pattern(
+        &mut self,
+        env: &mut JNIEnv,
+        v: &Value,
+        p: &Pattern,
+        out: &mut HashMap<String, Value>,
+    ) -> Result<bool, String> {
+        match p {
+            Pattern::Type {
+                type_name,
+                binding,
+            } => {
+                if !self.pattern_type_matches(env, v, type_name) {
+                    return Ok(false);
+                }
+                if let Some(name) = binding {
+                    out.insert(name.clone(), v.clone());
+                }
+                Ok(true)
+            }
+            Pattern::Record {
+                type_name,
+                components,
+            } => {
+                let (cls, fields) = match v {
+                    Value::ScriptObj(rc) => {
+                        let b = rc.borrow();
+                        (b.class.clone(), b.fields.clone())
+                    }
+                    _ => return Ok(false),
+                };
+                if !self.class_name_matches(&cls, type_name) || !self.class_is_record(&cls) {
+                    return Ok(false);
+                }
+                let names = self.record_components(&cls);
+                if names.len() != components.len() {
+                    return Ok(false);
+                }
+                for (name, cp) in names.iter().zip(components.iter()) {
+                    let fv = fields.get(name).cloned().unwrap_or(Value::Null);
+                    if !self.match_pattern(env, &fv, cp, out)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+        }
+    }
+
+    fn pattern_type_matches(&mut self, env: &mut JNIEnv, v: &Value, ty: &str) -> bool {
+        let simple = ty.rsplit('.').next().unwrap_or(ty);
+        // record 组件里的 `var` 只要求非 null
+        if simple == "var" {
+            return !matches!(v, Value::Null);
+        }
+        self.instance_of(env, v, ty)
+    }
+
+    fn class_name_matches(&self, class: &str, ty: &str) -> bool {
+        class == ty || ty.rsplit('.').next() == Some(class)
+    }
+
+    /// switch 表达式求值（Java 14 / 21 模式匹配）。
+    fn eval_switch_expr(
+        &mut self,
+        env: &mut JNIEnv,
+        subject: &Expr,
+        sections: &[SwitchSection],
+    ) -> Result<Value, String> {
+        let subj = self.eval(env, subject)?;
+        let (start, default_idx, bindings) = self.match_switch(env, &subj, sections)?;
+        let start = match start.or(default_idx) {
+            Some(i) => i,
+            None => return Err("switch 表达式没有匹配的分支".to_string()),
+        };
+        self.scopes.push(bindings);
+        let result = self.eval_switch_sections(env, sections, start);
+        self.scopes.pop();
+        result
+    }
+
+    fn eval_switch_sections(
+        &mut self,
+        env: &mut JNIEnv,
+        sections: &[SwitchSection],
+        mut i: usize,
+    ) -> Result<Value, String> {
+        loop {
+            if i >= sections.len() {
+                return Err("switch 表达式缺少 yield".to_string());
+            }
+            let (body, arrow) = match &sections[i] {
+                SwitchSection::Case { body, arrow, .. } => (body, *arrow),
+                SwitchSection::Default { body, arrow } => (body, *arrow),
+            };
+            // 箭头段 `case X -> expr;` 直接产出表达式值
+            if arrow && body.len() == 1 {
+                if let Stmt::Expr(e) = &body[0] {
+                    return self.eval(env, e);
+                }
+            }
+            match self.exec_list(env, body)? {
+                Flow::Yield(v) => return Ok(v),
+                Flow::Normal => i += 1,
+                Flow::Break(_) | Flow::Continue(_) | Flow::Return(_) => {
+                    return Err("switch 表达式中不能使用 break/continue/return".to_string())
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ 变量
+
+    fn lookup_opt(&self, name: &str) -> Option<Value> {
+        for scope in self.scopes.iter().rev() {
+            if let Some(v) = scope.get(name) {
+                return Some(v.clone());
+            }
+        }
+        if name == "$_" {
+            return Some(self.last_value.clone());
+        }
+        if let Some(Value::ScriptObj(rc)) = self.this_stack.last() {
+            let rc = rc.clone();
+            // 沿 `__outer` 链查找：成员内部类可以直接访问外围实例的字段。
+            let mut cur = Some(rc);
+            while let Some(rc) = cur {
+                let b = rc.borrow();
+                if let Some(v) = b.fields.get(name) {
+                    return Some(v.clone());
+                }
+                cur = match b.fields.get("__outer") {
+                    Some(Value::ScriptObj(o)) => Some(o.clone()),
+                    _ => None,
+                };
+            }
+        }
+        for cls in self.class_stack.iter().rev() {
+            // 嵌套类可以按简单名访问外围类的静态成员。
+            for c in enclosing_classes(cls) {
+                if let Some(v) = self.get_static(&c, name) {
+                    return Some(v);
+                }
+            }
+        }
+        None
+    }
+
+    fn try_static_import_field(&mut self, env: &mut JNIEnv, name: &str) -> Option<Value> {
+        let imports = self.static_imports.clone();
+        for (cls, member) in imports {
+            let wanted = match &member {
+                Some(m) => m == name,
+                None => true,
+            };
+            if !wanted {
+                continue;
+            }
+            if let Ok(v) = java::get_static_field(env, &cls, name) {
+                return Some(v);
+            }
+        }
+        None
+    }
+
+    fn lookup_var(&mut self, env: &mut JNIEnv, name: &str) -> Result<Value, String> {
+        if let Some(v) = self.lookup_opt(name) {
+            return Ok(v);
+        }
+        if let Some(key) = self.script_class_name(name) {
+            return Ok(Value::ClassRef(key));
+        }
+        if let Some(v) = self.try_static_import_field(env, name) {
+            return Ok(v);
+        }
+        let full = self.resolve_class_name(env, name);
+        if java::is_class(env, &full) {
+            return Ok(Value::ClassRef(full));
+        }
+        Err(format!("未定义的变量: {name}"))
+    }
+
+    fn resolve_class_name(&mut self, env: &mut JNIEnv, name: &str) -> String {
+        if let Some(full) = self.imports.get(name) {
+            return full.clone();
+        }
+        if name.contains('.') {
+            // `AlertDialog.Builder`：首段是导入的简单类名时补全包名。
+            if let Some((head, rest)) = name.split_once('.') {
+                if let Some(full) = self.imports.get(head) {
+                    return format!("{full}.{rest}");
+                }
+            }
+            return name.to_string();
+        }
+        for pkg in self.wildcards.clone() {
+            let cand = format!("{pkg}.{name}");
+            if java::is_class(env, &cand) {
+                return cand;
+            }
+        }
+        name.to_string()
+    }
+
+    // ------------------------------------------------------------ 求值
+
+    fn eval_args(&mut self, env: &mut JNIEnv, args: &[Expr]) -> Result<Vec<Value>, String> {
+        let mut out = Vec::with_capacity(args.len());
+        for a in args {
+            out.push(self.eval(env, a)?);
+        }
+        Ok(out)
+    }
+
+    fn eval(&mut self, env: &mut JNIEnv, e: &Expr) -> Result<Value, String> {
+        match e {
+            Expr::Int(i) => Ok(Value::Int(*i)),
+            Expr::Float(f) => Ok(Value::Float(*f)),
+            Expr::Str(s) => Ok(Value::Str(s.clone())),
+            Expr::Char(c) => Ok(Value::Char(*c)),
+            Expr::Bool(b) => Ok(Value::Bool(*b)),
+            Expr::Null => Ok(Value::Null),
+            Expr::Var(name) => self.lookup_var(env, name),
+            Expr::ArrayLit(items) => {
+                let mut vals = Vec::with_capacity(items.len());
+                for it in items {
+                    vals.push(self.eval(env, it)?);
+                }
+                Ok(Value::Array(Rc::new(RefCell::new(vals))))
+            }
+            Expr::Assign(target, value) => {
+                let v = self.eval(env, value)?;
+                self.assign(env, target, v.clone())?;
+                Ok(v)
+            }
+            Expr::OpAssign(op, target, value) => {
+                let cur = self.eval(env, target)?;
+                let rhs = self.eval(env, value)?;
+                let v = self.binary(env, *op, &cur, &rhs)?;
+                self.assign(env, target, v.clone())?;
+                Ok(v)
+            }
+            Expr::Binary(op, l, r) => {
+                match op {
+                    BinOp::And => {
+                        let lv = self.eval(env, l)?;
+                        if !lv.truthy() {
+                            return Ok(Value::Bool(false));
+                        }
+                        return Ok(Value::Bool(self.eval(env, r)?.truthy()));
+                    }
+                    BinOp::Or => {
+                        let lv = self.eval(env, l)?;
+                        if lv.truthy() {
+                            return Ok(Value::Bool(true));
+                        }
+                        return Ok(Value::Bool(self.eval(env, r)?.truthy()));
+                    }
+                    _ => {}
+                }
+                let lv = self.eval(env, l)?;
+                let rv = self.eval(env, r)?;
+                self.binary(env, *op, &lv, &rv)
+            }
+            Expr::Unary(op, x) => {
+                let v = self.eval(env, x)?;
+                match op {
+                    UnOp::Not => Ok(Value::Bool(!v.truthy())),
+                    UnOp::Neg => match &v {
+                        Value::Int(i) => Ok(Value::Int(i.wrapping_neg())),
+                        Value::Float(f) => Ok(Value::Float(-f)),
+                        Value::Char(c) => Ok(Value::Int(-(*c as i64))),
+                        Value::Bool(b) => Ok(Value::Int(if *b { -1 } else { 0 })),
+                        other => Err(format!("不能对 {} 取负", type_name(other))),
+                    },
+                    UnOp::Plus => match &v {
+                        Value::Int(_) | Value::Float(_) => Ok(v),
+                        Value::Char(c) => Ok(Value::Int(*c as i64)),
+                        other => Err(format!("不能对 {} 取正", type_name(other))),
+                    },
+                    UnOp::BitNot => match int_operand(&v) {
+                        Some(i) => Ok(Value::Int(!i)),
+                        None => Err(format!("不能对 {} 取反", type_name(&v))),
+                    },
+                }
+            }
+            Expr::Ternary(c, a, b) => {
+                if self.eval(env, c)?.truthy() {
+                    self.eval(env, a)
+                } else {
+                    self.eval(env, b)
+                }
+            }
+            Expr::Call(callee, args) => self.eval_call(env, callee, args),
+            // 显式类型实参在运行期被擦除，调用方式与普通调用一致。
+            Expr::TypedCall { callee, args, .. } => self.eval_call(env, callee, args),
+            Expr::New(name, args) => {
+                let vals = self.eval_args(env, args)?;
+                self.create_instance(env, &name.raw, &vals)
+            }
+            Expr::NewAnon { base, args, def } => {
+                let vals = self.eval_args(env, args)?;
+                let key = match self.script_class_name(&base.raw) {
+                    Some(k) => k,
+                    None => {
+                        // Java 接口：用脚本方法闭包生成动态代理
+                        let full = self.resolve_class_name(env, &base.raw);
+                        if java::is_class(env, &full) && java::is_interface(env, &full) {
+                            let m = def
+                                .methods
+                                .iter()
+                                .find(|m| !m.is_static && !m.is_abstract)
+                                .cloned()
+                                .ok_or_else(|| {
+                                    format!("匿名内部类 {} 没有实现方法", base.raw)
+                                })?;
+                            let c = Rc::new(Closure {
+                                params: m.params.clone(),
+                                body: LambdaBody::Block(m.body.clone()),
+                                captured: self.scopes.clone(),
+                                this_obj: None,
+                                this_class: self.class_stack.last().cloned(),
+                            });
+                            let id = java::lambda_id(&c) as usize;
+                            self.lambdas.insert(id, c);
+                            return java::make_proxy(
+                                env,
+                                java::current_session(),
+                                id as i64,
+                                &full,
+                            );
+                        }
+                        return Err(format!(
+                            "匿名内部类只支持脚本类、脚本接口或 Java 接口作为基类型：{}",
+                            base.raw
+                        ));
+                    }
+                };
+                let mut d = (**def).clone();
+                if self.classes.get(&key).map(|i| i.def.kind) == Some(ClassKind::Interface) {
+                    d.interfaces = vec![key.clone()];
+                } else {
+                    d.super_name = Some(key.clone());
+                }
+                self.define_class(env, &d)?;
+                self.create_instance(env, &d.name, &vals)
+            }
+            Expr::NewInner { outer, name, args } => {
+                let outer_v = self.eval(env, outer)?;
+                let vals = self.eval_args(env, args)?;
+                // 优先按外围实例的实际类型拼接 `Outer$Inner`。
+                let target = match &outer_v {
+                    Value::ScriptObj(rc) => {
+                        let cand = format!("{}${name}", rc.borrow().class);
+                        if self.classes.contains_key(&cand) {
+                            cand
+                        } else {
+                            name.clone()
+                        }
+                    }
+                    _ => name.clone(),
+                };
+                let inst = self.create_instance(env, &target, &vals)?;
+                if let (Value::ScriptObj(inner), Value::ScriptObj(outer_rc)) = (&inst, &outer_v) {
+                    inner
+                        .borrow_mut()
+                        .fields
+                        .insert("__outer".to_string(), Value::ScriptObj(outer_rc.clone()));
+                }
+                Ok(inst)
+            }
+            Expr::NewArray {
+                elem_type,
+                dims,
+                init,
+            } => self.build_array(env, &elem_type.raw, dims, init),
+            Expr::Member(obj, name) => self.eval_member(env, obj, name),
+            Expr::Index(obj, idx) => {
+                let base = self.eval(env, obj)?;
+                let i = self.eval(env, idx)?;
+                let n = as_int(&i).ok_or_else(|| "数组下标必须是整数".to_string())?;
+                match &base {
+                    Value::Array(items) => {
+                        let items = items.borrow();
+                        if n < 0 || n as usize >= items.len() {
+                            return Err(format!(
+                                "java.lang.ArrayIndexOutOfBoundsException: {} (长度 {})",
+                                n,
+                                items.len()
+                            ));
+                        }
+                        Ok(items[n as usize].clone())
+                    }
+                    Value::Str(s) => match s.chars().nth(n.max(0) as usize) {
+                        Some(c) => Ok(Value::Char(c)),
+                        None => {
+                            Err("java.lang.StringIndexOutOfBoundsException".to_string())
+                        }
+                    },
+                    Value::Obj(_) => java::invoke(env, &base, "get", &[i]),
+                    other => Err(format!("{} 不支持下标访问", type_name(other))),
+                }
+            }
+            Expr::Cast(ty, inner) => {
+                let v = self.eval(env, inner)?;
+                self.cast_value(env, &ty.raw, v)
+            }
+            Expr::InstanceOf(inner, ty, binding) => {
+                let v = self.eval(env, inner)?;
+                let ok = self.instance_of(env, &v, ty);
+                if ok {
+                    if let Some(name) = binding {
+                        self.declare_last(name, v);
+                    }
+                }
+                Ok(Value::Bool(ok))
+            }
+            Expr::InstanceOfPattern(inner, pattern) => {
+                let v = self.eval(env, inner)?;
+                let mut binds = HashMap::new();
+                let ok = self.match_pattern(env, &v, pattern, &mut binds)?;
+                if ok {
+                    for (name, val) in binds {
+                        self.declare_last(&name, val);
+                    }
+                }
+                Ok(Value::Bool(ok))
+            }
+            Expr::Switch { subject, sections } => {
+                self.eval_switch_expr(env, subject, sections)
+            }
+            Expr::IncDec {
+                target,
+                delta,
+                prefix,
+            } => {
+                let old = self.eval(env, target)?;
+                let new = match &old {
+                    Value::Int(i) => Value::Int(i.wrapping_add(*delta)),
+                    Value::Float(f) => Value::Float(*f + *delta as f64),
+                    Value::Char(c) => {
+                        let code = (*c as i64).wrapping_add(*delta) as u32 & 0xFFFF;
+                        Value::Char(char::from_u32(code).unwrap_or('\0'))
+                    }
+                    Value::Bool(b) => Value::Int(if *b { 1 } else { 0 } + *delta),
+                    other => {
+                        return Err(format!("自增/自减的目标必须是数字，实际是 {}", type_name(other)))
+                    }
+                };
+                self.assign(env, target, new.clone())?;
+                Ok(if *prefix { new } else { old })
+            }
+            Expr::This | Expr::Super => match self.this_stack.last() {
+                Some(v) => Ok(v.clone()),
+                None => Err("this/super 只能在实例成员中使用".to_string()),
+            },
+            Expr::ClassLit(name) => {
+                if let Some(key) = self.script_class_name(name) {
+                    Ok(Value::ClassRef(key))
+                } else {
+                    let full = self.resolve_class_name(env, name);
+                    // Java 类型直接返回真实的 Class 对象，支持反射 API
+                    if java::is_class(env, &full) {
+                        java::class_object(env, &full)
+                    } else {
+                        Ok(Value::ClassRef(full))
+                    }
+                }
+            }
+            Expr::Lambda { params, body } => {
+                let c = Rc::new(Closure {
+                    params: params
+                        .iter()
+                        .map(|n| Param {
+                            name: n.clone(),
+                            ty: TypeRef::new("Object"),
+                        })
+                        .collect(),
+                    body: body.clone(),
+                    captured: self.scopes.clone(),
+                    this_obj: self.this_stack.last().cloned(),
+                    this_class: self.class_stack.last().cloned(),
+                });
+                // 注册闭包，供 Java 函数式接口回调时查找
+                let id = java::lambda_id(&c) as usize;
+                self.lambdas.insert(id, c.clone());
+                Ok(Value::Lambda(c))
+            }
+            Expr::MethodRef(target, name) => {
+                let t = self.eval(env, target)?;
+                Ok(Value::MethodRef(Box::new(t), name.clone()))
+            }
+        }
+    }
+
+    fn build_array(
+        &mut self,
+        env: &mut JNIEnv,
+        elem_type: &str,
+        dims: &[Option<Expr>],
+        init: &Option<Box<Expr>>,
+    ) -> Result<Value, String> {
+        if let Some(init) = init {
+            return self.eval(env, init);
+        }
+        let mut lens: Vec<usize> = Vec::new();
+        for d in dims {
+            match d {
+                Some(e) => {
+                    let v = self.eval(env, e)?;
+                    let n = as_int(&v).ok_or_else(|| "数组长度必须是整数".to_string())?;
+                    if n < 0 {
+                        return Err("java.lang.NegativeArraySizeException".to_string());
+                    }
+                    lens.push(n as usize);
+                }
+                None => break,
+            }
+        }
+        if lens.is_empty() {
+            return Err(format!("new {elem_type}[] 缺少长度"));
+        }
+        Ok(build_array_dims(&lens, elem_type))
+    }
+
+    fn instance_of(&mut self, env: &mut JNIEnv, v: &Value, ty: &str) -> bool {
+        if ty.ends_with("[]") {
+            return matches!(v, Value::Array(_));
+        }
+        let simple = ty.rsplit('.').next().unwrap_or(ty);
+        match simple {
+            "int" | "short" | "byte" | "long" | "Integer" | "Short" | "Byte" | "Long"
+            | "Number" => return matches!(v, Value::Int(_) | Value::Char(_)),
+            "float" | "double" | "Float" | "Double" => {
+                return matches!(v, Value::Int(_) | Value::Float(_) | Value::Char(_))
+            }
+            "boolean" | "Boolean" => return matches!(v, Value::Bool(_)),
+            "char" | "Character" => return matches!(v, Value::Char(_)),
+            "String" | "CharSequence" => return matches!(v, Value::Str(_)),
+            "Class" => {
+                return match v {
+                    Value::ClassRef(_) => true,
+                    Value::Obj(_) => java::is_instance(env, v, "java.lang.Class"),
+                    _ => false,
+                }
+            }
+            "Object" | "Cloneable" | "Serializable" => return !matches!(v, Value::Null),
+            _ => {}
+        }
+        if let Some(key) = self.script_class_name(ty) {
+            return match v {
+                Value::ScriptObj(rc) => {
+                    let cls = rc.borrow().class.clone();
+                    self.script_is_a(&cls, &key)
+                }
+                _ => false,
+            };
+        }
+        match v {
+            Value::Null => false,
+            Value::Obj(_) => {
+                let full = self.resolve_class_name(env, ty);
+                java::is_instance(env, v, &full)
+            }
+            _ => false,
+        }
+    }
+
+    fn eval_member(
+        &mut self,
+        env: &mut JNIEnv,
+        base: &Expr,
+        name: &str,
+    ) -> Result<Value, String> {
+        if let Some(path) = dotted_path(base) {
+            // 首段已是变量时，这是对象成员访问，不做类解析。
+            if self.lookup_opt(dotted_head(&path)).is_none() {
+                if let Some(key) = self.script_class_name(&path) {
+                    if let Some(v) = self.get_static(&key, name) {
+                        return Ok(v);
+                    }
+                    // 嵌套类型：Outer.Inner
+                    if let Some(inner) = self.script_class_name(&format!("{path}.{name}")) {
+                        return Ok(Value::ClassRef(inner));
+                    }
+                    return Err(format!("{key} 没有静态字段 {name}"));
+                }
+                let full = self.resolve_class_name(env, &path);
+                if java::is_class(env, &full) {
+                    // Java 嵌套类型：Map.Entry 等
+                    let nested = format!("{full}.{name}");
+                    if java::is_class(env, &nested) {
+                        return Ok(Value::ClassRef(nested));
+                    }
+                    return java::get_static_field(env, &full, name);
+                }
+            }
+        }
+        let base_v = self.eval(env, base)?;
+        match &base_v {
+            Value::Str(s) => {
+                if name == "length" {
+                    Ok(Value::Int(s.chars().count() as i64))
+                } else {
+                    Err(format!("String 没有字段 {name}"))
+                }
+            }
+            Value::Array(items) => {
+                if name == "length" {
+                    Ok(Value::Int(items.borrow().len() as i64))
+                } else {
+                    Err(format!("数组没有字段 {name}"))
+                }
+            }
+            Value::ScriptObj(rc) => {
+                let rc = rc.clone();
+                let (field, class) = {
+                    let b = rc.borrow();
+                    (b.fields.get(name).cloned(), b.class.clone())
+                };
+                if let Some(v) = field {
+                    return Ok(v);
+                }
+                if let Some(v) = self.get_static(&class, name) {
+                    return Ok(v);
+                }
+                Err(format!("{class} 没有字段 {name}"))
+            }
+            Value::ClassRef(c) => {
+                let c = c.clone();
+                if let Some(v) = self.get_static(&c, name) {
+                    return Ok(v);
+                }
+                if let Some(inner) = self.script_class_name(&format!("{c}.{name}")) {
+                    return Ok(Value::ClassRef(inner));
+                }
+                let full = self.resolve_class_name(env, &c);
+                let nested = format!("{full}.{name}");
+                if java::is_class(env, &nested) {
+                    return Ok(Value::ClassRef(nested));
+                }
+                java::get_static_field(env, &full, name)
+            }
+            Value::Obj(_) => java::get_field(env, &base_v, name),
+            other => Err(format!("{} 没有字段 {name}", type_name(other))),
+        }
+    }
+
+    fn eval_call(
+        &mut self,
+        env: &mut JNIEnv,
+        callee: &Expr,
+        args: &[Expr],
+    ) -> Result<Value, String> {
+        if let Expr::Member(inner, method) = callee {
+            if method == "print" || method == "println" {
+                if let Expr::Member(owner, field) = inner.as_ref() {
+                    if field == "out" || field == "err" {
+                        if let Expr::Var(sys) = owner.as_ref() {
+                            if sys == "System" {
+                                return self.output(env, args, method == "println", field == "err");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        match callee {
+            Expr::Var(name) => self.call_by_name(env, name, args),
+            Expr::Member(obj, name) => {
+                if matches!(obj.as_ref(), Expr::Super) {
+                    return self.call_super_method(env, name, args);
+                }
+                // `A.super.m()`：限定调用某个接口的默认方法。
+                if let Expr::Member(inner, seg) = obj.as_ref() {
+                    if seg == "super" {
+                        if let Expr::Var(cls) = inner.as_ref() {
+                            if self.lookup_opt(cls).is_none() {
+                                if let Some(key) = self.script_class_name(cls) {
+                                    return self
+                                        .call_qualified_super_method(env, &key, name, args);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(path) = dotted_path(obj) {
+                    // 首段是变量则说明是对象方法调用；否则先尝试当成类名做静态调用。
+                    if self.lookup_opt(dotted_head(&path)).is_none() {
+                        let script_cls = self.script_class_name(&path).is_some();
+                        let full = self.resolve_class_name(env, &path);
+                        if script_cls || java::is_class(env, &full) {
+                            let vals = self.eval_args(env, args)?;
+                            if let Some(v) = self.call_static_script(env, &path, name, &vals)? {
+                                return Ok(v);
+                            }
+                            return java::call_static(env, &full, name, &vals);
+                        }
+                    }
+                }
+                let base = self.eval(env, obj)?;
+                let vals = self.eval_args(env, args)?;
+                self.invoke_value_method(env, &base, name, &vals)
+            }
+            _ => {
+                let base = self.eval(env, callee)?;
+                let vals = self.eval_args(env, args)?;
+                self.call_value(env, &base, &vals)
+            }
+        }
+    }
+
+    fn call_by_name(
+        &mut self,
+        env: &mut JNIEnv,
+        name: &str,
+        args: &[Expr],
+    ) -> Result<Value, String> {
+        // 1) 变量里的 Lambda / 方法引用
+        if let Some(v) = self.lookup_opt(name) {
+            if matches!(v, Value::Lambda(_) | Value::MethodRef(_, _)) {
+                let vals = self.eval_args(env, args)?;
+                return self.call_value(env, &v, &vals);
+            }
+        }
+        // 2) 当前实例的方法
+        let this_rc = match self.this_stack.last() {
+            Some(Value::ScriptObj(rc)) => Some(rc.clone()),
+            _ => None,
+        };
+        if let Some(rc) = this_rc.clone() {
+            let class = rc.borrow().class.clone();
+            if let Some((owner, m)) = self.find_method_owner(&class, name) {
+                if !m.is_static {
+                    let vals = self.eval_args(env, args)?;
+                    let this = Value::ScriptObj(rc);
+                    return self.exec_method(env, &owner, &this, &m, &vals);
+                }
+            }
+        }
+        // 2.5) 实例内建方法：Object 的 toString/equals/hashCode/getClass，枚举的 name/ordinal/compareTo
+        if let Some(rc) = this_rc {
+            let class = rc.borrow().class.clone();
+            let is_enum = self.is_enum_class(&class);
+            let builtin = matches!(name, "toString" | "equals" | "hashCode" | "getClass")
+                || (is_enum && matches!(name, "name" | "ordinal" | "compareTo"));
+            if builtin {
+                let vals = self.eval_args(env, args)?;
+                return self.invoke_value_method(env, &Value::ScriptObj(rc), name, &vals);
+            }
+        }
+        // 3) 所在类（含外围类）的静态方法
+        let chain = self.class_stack.clone();
+        for cls in chain.iter().rev() {
+            for c in enclosing_classes(cls) {
+                if let Some((owner, m)) = self.find_static_method(&c, name) {
+                    let vals = self.eval_args(env, args)?;
+                    return self.exec_static_method(env, &owner, &m, &vals);
+                }
+            }
+        }
+        // 4) 顶层函数
+        if let Some(f) = self.funcs.get(name).cloned() {
+            let vals = self.eval_args(env, args)?;
+            return self.exec_func(env, &f, &vals);
+        }
+        // 5) 内建
+        match name {
+            "print" => return self.output(env, args, false, false),
+            "println" => return self.output(env, args, true, false),
+            "eval" => {
+                let vals = self.eval_args(env, args)?;
+                let src = match vals.first() {
+                    Some(v) => self.stringify(env, v),
+                    None => return Err("eval() 需要一个参数".to_string()),
+                };
+                self.run(env, &src)?;
+                return Ok(self.last_value.clone());
+            }
+            _ => {}
+        }
+        // 6) 静态导入
+        let mut last_err: Option<String> = None;
+        let imports = self.static_imports.clone();
+        for (cls, member) in imports {
+            let wanted = match &member {
+                Some(m) => m == name,
+                None => true,
+            };
+            if !wanted {
+                continue;
+            }
+            let vals = self.eval_args(env, args)?;
+            match java::call_static(env, &cls, name, &vals) {
+                Ok(v) => return Ok(v),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| format!("没有方法: {name}")))
+    }
+
+    fn call_super_method(
+        &mut self,
+        env: &mut JNIEnv,
+        name: &str,
+        args: &[Expr],
+    ) -> Result<Value, String> {
+        let this = match self.this_stack.last() {
+            Some(v) => v.clone(),
+            None => return Err("super 只能在实例成员中使用".to_string()),
+        };
+        let class = match &this {
+            Value::ScriptObj(rc) => rc.borrow().class.clone(),
+            _ => String::new(),
+        };
+        let sup = self
+            .classes
+            .get(&class)
+            .and_then(|i| i.def.super_name.clone());
+        if let Some(sup) = sup {
+            if let Some((owner, m)) = self.find_method_owner(&sup, name) {
+                let vals = self.eval_args(env, args)?;
+                return self.exec_method(env, &owner, &this, &m, &vals);
+            }
+        }
+        Err(format!("父类没有方法 {name}"))
+    }
+
+    /// `A.super.m()`：只在接口 A 自身的继承链中查找默认方法，跳过实现类。
+    fn call_qualified_super_method(
+        &mut self,
+        env: &mut JNIEnv,
+        iface: &str,
+        name: &str,
+        args: &[Expr],
+    ) -> Result<Value, String> {
+        let this = match self.this_stack.last() {
+            Some(v) => v.clone(),
+            None => return Err("super 只能在实例成员中使用".to_string()),
+        };
+        let mut visited = Vec::new();
+        if let Some((owner, m)) = self.find_instance_method(iface, name, &mut visited) {
+            let vals = self.eval_args(env, args)?;
+            return self.exec_method(env, &owner, &this, &m, &vals);
+        }
+        Err(format!("{iface} 没有方法 {name}"))
+    }
+
+    fn invoke_value_method(
+        &mut self,
+        env: &mut JNIEnv,
+        base: &Value,
+        name: &str,
+        vals: &[Value],
+    ) -> Result<Value, String> {
+        match base {
+            Value::Str(s) => self.string_method(env, s, name, vals),
+            Value::Char(c) => self.char_method(env, *c, name, vals),
+            Value::Array(items) => match name {
+                "length" => Ok(Value::Int(items.borrow().len() as i64)),
+                "clone" => {
+                    let copy = items.borrow().clone();
+                    Ok(Value::Array(Rc::new(RefCell::new(copy))))
+                }
+                "toString" => Ok(Value::Str(display(env, base))),
+                _ => Err(format!("数组不支持方法 {name}")),
+            },
+            Value::Obj(_) => java::invoke(env, base, name, vals),
+            Value::ScriptObj(rc) => {
+                let rc = rc.clone();
+                let class = rc.borrow().class.clone();
+                if let Some((owner, m)) = self.find_method_owner(&class, name) {
+                    if !m.is_static {
+                        let this = Value::ScriptObj(rc.clone());
+                        return self.exec_method(env, &owner, &this, &m, vals);
+                    }
+                }
+                if self.class_is_record(&class) {
+                    let comps = self.record_components(&class);
+                    match name {
+                        "toString" => {
+                            return Ok(Value::Str(self.record_string(env, &rc, &comps)))
+                        }
+                        "equals" => {
+                            let same = match vals.first() {
+                                Some(Value::ScriptObj(other)) => {
+                                    if other.borrow().class != class {
+                                        false
+                                    } else {
+                                        let mut ok = true;
+                                        for c in &comps {
+                                            let a = rc
+                                                .borrow()
+                                                .fields
+                                                .get(c)
+                                                .cloned()
+                                                .unwrap_or(Value::Null);
+                                            let b = other
+                                                .borrow()
+                                                .fields
+                                                .get(c)
+                                                .cloned()
+                                                .unwrap_or(Value::Null);
+                                            if !eq_values(&*env, &a, &b) {
+                                                ok = false;
+                                                break;
+                                            }
+                                        }
+                                        ok
+                                    }
+                                }
+                                _ => false,
+                            };
+                            return Ok(Value::Bool(same));
+                        }
+                        "hashCode" => {
+                            let h = self.record_hash(env, &rc, &comps);
+                            return Ok(Value::Int(h));
+                        }
+                        _ => {}
+                    }
+                }
+                match name {
+                    "toString" => Ok(Value::Str(self.instance_string(env, &rc))),
+                    "getClass" => Ok(Value::ClassRef(class.clone())),
+                    "equals" => Ok(Value::Bool(match vals.first() {
+                        Some(Value::ScriptObj(other)) => Rc::ptr_eq(&rc, other),
+                        _ => false,
+                    })),
+                    "hashCode" => Ok(Value::Int(Rc::as_ptr(&rc) as usize as i64)),
+                    "name" => {
+                        let b = rc.borrow();
+                        match b.fields.get("__name") {
+                            Some(Value::Str(s)) => Ok(Value::Str(s.clone())),
+                            _ => Ok(Value::Null),
+                        }
+                    }
+                    "ordinal" => {
+                        let b = rc.borrow();
+                        match b.fields.get("__ordinal") {
+                            Some(Value::Int(i)) => Ok(Value::Int(*i)),
+                            _ => Ok(Value::Int(-1)),
+                        }
+                    }
+                    "compareTo" => {
+                        let mine = {
+                            let b = rc.borrow();
+                            match b.fields.get("__ordinal") {
+                                Some(Value::Int(i)) => *i,
+                                _ => 0,
+                            }
+                        };
+                        let other = match vals.first() {
+                            Some(Value::ScriptObj(o)) => {
+                                let b = o.borrow();
+                                match b.fields.get("__ordinal") {
+                                    Some(Value::Int(i)) => *i,
+                                    _ => 0,
+                                }
+                            }
+                            _ => 0,
+                        };
+                        Ok(Value::Int(mine - other))
+                    }
+                    _ => Err(format!("{class} 没有方法 {name}")),
+                }
+            }
+            Value::ClassRef(c) => {
+                let c = c.clone();
+                // getMethod 返回的方法占位符：@method:声明类:方法名
+                if let Some(rest) = c.strip_prefix("@method:") {
+                    let mut parts = rest.splitn(2, ':');
+                    let owner = parts.next().unwrap_or("").to_string();
+                    let mname = parts.next().unwrap_or("").to_string();
+                    return match name {
+                        "getName" => Ok(Value::Str(mname)),
+                        "getDeclaringClass" => Ok(Value::ClassRef(owner)),
+                        "toString" => Ok(Value::Str(format!("{owner}.{mname}()"))),
+                        "isAnnotationPresent" => Ok(Value::Bool(false)),
+                        "hashCode" => Ok(Value::Int(
+                            (owner.len() as i64) * 31 + mname.len() as i64,
+                        )),
+                        "equals" => Ok(Value::Bool(match vals.first() {
+                            Some(Value::ClassRef(o)) => *o == c,
+                            _ => false,
+                        })),
+                        _ => Err(format!("Method 没有方法 {name}")),
+                    };
+                }
+                match name {
+                    "getSimpleName" => {
+                        let simple = c.rsplit(['.', '$']).next().unwrap_or(&c).to_string();
+                        return Ok(Value::Str(simple));
+                    }
+                    "getName" => {
+                        if self.classes.contains_key(&c) {
+                            return Ok(Value::Str(c.clone()));
+                        }
+                        let full = self.resolve_class_name(env, &c);
+                        return Ok(Value::Str(full));
+                    }
+                    "isInterface" => {
+                        if let Some(info) = self.classes.get(&c) {
+                            return Ok(Value::Bool(info.def.kind == ClassKind::Interface));
+                        }
+                        let full = self.resolve_class_name(env, &c);
+                        return Ok(Value::Bool(java::is_interface(env, &full)));
+                    }
+                    "isAnnotationPresent" => return Ok(Value::Bool(false)),
+                    "getMethod" => {
+                        let mname = match vals.first() {
+                            Some(Value::Str(s)) => s.clone(),
+                            _ => return Err("方法名必须是字符串".to_string()),
+                        };
+                        let known = if self.classes.contains_key(&c) {
+                            self.find_method_owner(&c, &mname).is_some()
+                        } else {
+                            let full = self.resolve_class_name(env, &c);
+                            java::has_method(env, &full, &mname)
+                        };
+                        if !known {
+                            return Err(format!(
+                                "java.lang.NoSuchMethodException: {c}.{mname}()"
+                            ));
+                        }
+                        return Ok(Value::ClassRef(format!("@method:{c}:{mname}")));
+                    }
+                    "getDeclaredMethods" | "getMethods" => {
+                        let list = match self.classes.get(&c) {
+                            Some(info) => info
+                                .def
+                                .methods
+                                .iter()
+                                .map(|m| Value::ClassRef(format!("@method:{c}:{}", m.name)))
+                                .collect(),
+                            None => Vec::new(),
+                        };
+                        return Ok(Value::Array(Rc::new(RefCell::new(list))));
+                    }
+                    _ => {}
+                }
+                if let Some(v) = self.call_static_script(env, &c, name, vals)? {
+                    return Ok(v);
+                }
+                let full = self.resolve_class_name(env, &c);
+                java::call_static(env, &full, name, vals)
+            }
+            Value::Lambda(_) | Value::MethodRef(_, _) => self.call_value(env, base, vals),
+            Value::Null => Err(format!(
+                "java.lang.NullPointerException: 在 null 上调用 {name}"
+            )),
+            // 基本类型先装箱再调用 Java 方法（getClass / intValue 等）
+            Value::Int(_) | Value::Float(_) | Value::Bool(_) => {
+                java::invoke(env, base, name, vals)
+            }
+        }
+    }
+
+    fn stringify(&mut self, env: &mut JNIEnv, v: &Value) -> String {
+        match v {
+            Value::ScriptObj(rc) => {
+                let rc = rc.clone();
+                self.instance_string(env, &rc)
+            }
+            other => display(env, other),
+        }
+    }
+
+    fn assign(
+        &mut self,
+        env: &mut JNIEnv,
+        target: &Expr,
+        val: Value,
+    ) -> Result<(), String> {
+        match target {
+            Expr::Var(name) => {
+                for scope in self.scopes.iter_mut().rev() {
+                    if let Some(slot) = scope.get_mut(name) {
+                        *slot = val;
+                        return Ok(());
+                    }
+                }
+                let this_rc = match self.this_stack.last() {
+                    Some(Value::ScriptObj(rc)) => Some(rc.clone()),
+                    _ => None,
+                };
+                if let Some(rc) = this_rc {
+                    let mut b = rc.borrow_mut();
+                    if b.fields.contains_key(name) {
+                        b.fields.insert(name.clone(), val);
+                        return Ok(());
+                    }
+                }
+                let chain = self.class_stack.clone();
+                for cls in chain.iter().rev() {
+                    for c in enclosing_classes(cls) {
+                        if self.set_static(&c, name, val.clone()) {
+                            return Ok(());
+                        }
+                    }
+                }
+                self.declare_last(name, val);
+                Ok(())
+            }
+            Expr::Index(obj, idx) => {
+                let base = self.eval(env, obj)?;
+                let i = self.eval(env, idx)?;
+                let n = as_int(&i).ok_or_else(|| "数组下标必须是整数".to_string())?;
+                match &base {
+                    Value::Array(items) => {
+                        let mut items = items.borrow_mut();
+                        if n < 0 || n as usize >= items.len() {
+                            return Err(format!(
+                                "java.lang.ArrayIndexOutOfBoundsException: {} (长度 {})",
+                                n,
+                                items.len()
+                            ));
+                        }
+                        items[n as usize] = val;
+                        Ok(())
+                    }
+                    other => Err(format!("{} 不支持下标赋值", type_name(other))),
+                }
+            }
+            Expr::Member(obj, name) => {
+                if matches!(obj.as_ref(), Expr::Super) {
+                    let this_rc = match self.this_stack.last() {
+                        Some(Value::ScriptObj(rc)) => Some(rc.clone()),
+                        _ => None,
+                    };
+                    if let Some(rc) = this_rc {
+                        rc.borrow_mut().fields.insert(name.clone(), val);
+                        return Ok(());
+                    }
+                    return Err("super 只能在实例成员中赋值".to_string());
+                }
+                let explicit = match obj.as_ref() {
+                    Expr::Var(cls) => Some(cls.clone()),
+                    _ => None,
+                };
+                if let Some(cls) = explicit {
+                    if self.lookup_opt(&cls).is_none() {
+                        if let Some(key) = self.script_class_name(&cls) {
+                            if !self.set_static(&key, name, val.clone()) {
+                                self.put_static(&key, name, val);
+                            }
+                            return Ok(());
+                        }
+                        let full = self.resolve_class_name(env, &cls);
+                        if java::is_class(env, &full) {
+                            java::set_static_field(env, &full, name, &val)?;
+                            return Ok(());
+                        }
+                    }
+                }
+                let base = self.eval(env, obj)?;
+                match &base {
+                    Value::ScriptObj(rc) => {
+                        let rc = rc.clone();
+                        rc.borrow_mut().fields.insert(name.clone(), val);
+                        Ok(())
+                    }
+                    Value::ClassRef(c) => {
+                        let c = c.clone();
+                        if let Some(key) = self.script_class_name(&c) {
+                            if !self.set_static(&key, name, val.clone()) {
+                                self.put_static(&key, name, val);
+                            }
+                            Ok(())
+                        } else {
+                            let full = self.resolve_class_name(env, &c);
+                            java::set_static_field(env, &full, name, &val)
+                        }
+                    }
+                    Value::Obj(_) => java::set_field(env, &base, name, &val),
+                    other => Err(format!("{} 不能赋值字段", type_name(other))),
+                }
+            }
+            _ => Err("非法的赋值目标".to_string()),
+        }
+    }
+
+    fn binary(
+        &mut self,
+        env: &mut JNIEnv,
+        op: BinOp,
+        l: &Value,
+        r: &Value,
+    ) -> Result<Value, String> {
+        match op {
+            BinOp::Add if matches!(l, Value::Str(_)) || matches!(r, Value::Str(_)) => {
+                let a = self.stringify(env, l);
+                let b = self.stringify(env, r);
+                Ok(Value::Str(format!("{a}{b}")))
+            }
+            BinOp::Eq => Ok(Value::Bool(eq_values(&*env, l, r))),
+            BinOp::Ne => Ok(Value::Bool(!eq_values(&*env, l, r))),
+            BinOp::And => Ok(Value::Bool(l.truthy() && r.truthy())),
+            BinOp::Or => Ok(Value::Bool(l.truthy() || r.truthy())),
+            BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge => {
+                if let (Value::Str(a), Value::Str(b)) = (l, r) {
+                    let ord = a.cmp(b);
+                    let ok = match op {
+                        BinOp::Lt => ord.is_lt(),
+                        BinOp::Gt => ord.is_gt(),
+                        BinOp::Le => ord.is_le(),
+                        _ => ord.is_ge(),
+                    };
+                    return Ok(Value::Bool(ok));
+                }
+                if let (Some(a), Some(b)) = (int_operand(l), int_operand(r)) {
+                    return Ok(Value::Bool(match op {
+                        BinOp::Lt => a < b,
+                        BinOp::Gt => a > b,
+                        BinOp::Le => a <= b,
+                        _ => a >= b,
+                    }));
+                }
+                let (a, b) = match (as_f64(l), as_f64(r)) {
+                    (Some(a), Some(b)) => (a, b),
+                    _ => {
+                        return Err(format!(
+                            "{} 与 {} 不能比较",
+                            type_name(l),
+                            type_name(r)
+                        ))
+                    }
+                };
+                Ok(Value::Bool(match op {
+                    BinOp::Lt => a < b,
+                    BinOp::Gt => a > b,
+                    BinOp::Le => a <= b,
+                    _ => a >= b,
+                }))
+            }
+            _ => self.arith(op, l, r),
+        }
+    }
+
+    fn arith(&mut self, op: BinOp, l: &Value, r: &Value) -> Result<Value, String> {
+        if let (Some(a), Some(b)) = (int_operand(l), int_operand(r)) {
+            return match op {
+                BinOp::Sub => Ok(Value::Int(a.wrapping_sub(b))),
+                BinOp::Mul => Ok(Value::Int(a.wrapping_mul(b))),
+                BinOp::Div => {
+                    if b == 0 {
+                        Err("java.lang.ArithmeticException: / by zero".to_string())
+                    } else {
+                        Ok(Value::Int(a.wrapping_div(b)))
+                    }
+                }
+                BinOp::Mod => {
+                    if b == 0 {
+                        Err("java.lang.ArithmeticException: / by zero".to_string())
+                    } else {
+                        Ok(Value::Int(a.wrapping_rem(b)))
+                    }
+                }
+                BinOp::BitAnd => Ok(Value::Int(a & b)),
+                BinOp::BitOr => Ok(Value::Int(a | b)),
+                BinOp::BitXor => Ok(Value::Int(a ^ b)),
+                BinOp::Shl => Ok(Value::Int(a.wrapping_shl((b as u32) & 63))),
+                BinOp::Shr => Ok(Value::Int(((a as i64) >> ((b as u32) & 63)) as i64)),
+                BinOp::ShrU => Ok(Value::Int(((a as u64) >> ((b as u32) & 63)) as i64)),
+                _ => Ok(Value::Int(a.wrapping_add(b))),
+            };
+        }
+        let (a, b) = match (as_f64(l), as_f64(r)) {
+            (Some(a), Some(b)) => (a, b),
+            _ => {
+                return Err(format!(
+                    "运算符 {} 不支持 {} 和 {}",
+                    op_name(op),
+                    type_name(l),
+                    type_name(r)
+                ))
+            }
+        };
+        Ok(Value::Float(match op {
+            BinOp::Add => a + b,
+            BinOp::Sub => a - b,
+            BinOp::Mul => a * b,
+            BinOp::Div => a / b,
+            BinOp::Mod => a % b,
+            _ => return Err(format!("{} 不支持浮点数", op_name(op))),
+        }))
+    }
+
+    fn output(
+        &mut self,
+        env: &mut JNIEnv,
+        args: &[Expr],
+        newline: bool,
+        err: bool,
+    ) -> Result<Value, String> {
+        let mut text = String::new();
+        for a in args {
+            let v = self.eval(env, a)?;
+            text.push_str(&self.stringify(env, &v));
+        }
+        if newline {
+            text.push('\n');
+        }
+        let method = if err { "onError" } else { "onOutput" };
+        java::host_call(env, &self.host, method, &text);
+        java::clear_pending(env);
+        Ok(Value::Null)
+    }
+
+    fn cast_value(
+        &mut self,
+        env: &mut JNIEnv,
+        ty: &str,
+        v: Value,
+    ) -> Result<Value, String> {
+        match ty {
+            "int" | "long" | "short" | "byte" => {
+                let n = match &v {
+                    Value::Str(s) => s
+                        .trim()
+                        .parse::<i64>()
+                        .or_else(|_| s.trim().parse::<f64>().map(|f| f as i64))
+                        .map_err(|_| format!("java.lang.NumberFormatException: {s}"))?,
+                    other => as_int(other)
+                        .ok_or_else(|| format!("不能把 {} 转成 {ty}", type_name(other)))?,
+                };
+                // Java 强转按目标宽度截断：`(byte)300 == 44`。
+                let n = match ty {
+                    "byte" => (n as i8) as i64,
+                    "short" => (n as i16) as i64,
+                    "int" => (n as i32) as i64,
+                    _ => n,
+                };
+                Ok(Value::Int(n))
+            }
+            "float" | "double" => {
+                let f = match &v {
+                    Value::Str(s) => s
+                        .trim()
+                        .parse::<f64>()
+                        .map_err(|_| format!("java.lang.NumberFormatException: {s}"))?,
+                    other => as_f64(other)
+                        .ok_or_else(|| format!("不能把 {} 转成 {ty}", type_name(other)))?,
+                };
+                Ok(Value::Float(f))
+            }
+            "boolean" => Ok(Value::Bool(v.truthy())),
+            "char" => match &v {
+                Value::Char(c) => Ok(Value::Char(*c)),
+                other => {
+                    let n = as_int(other)
+                        .ok_or_else(|| format!("不能把 {} 转成 char", type_name(other)))?;
+                    // char 是无符号 16 位，越界按低位截断。
+                    char::from_u32((n as u16) as u32)
+                        .map(Value::Char)
+                        .ok_or_else(|| "java.lang.ClassCastException: 非法的 char 值".to_string())
+                }
+            },
+            "String" | "java.lang.String" => Ok(Value::Str(self.stringify(env, &v))),
+            _ if ty.ends_with("[]") => match v {
+                Value::Array(_) => Ok(v),
+                other => Err(format!(
+                    "java.lang.ClassCastException: 不能把 {} 转成 {ty}",
+                    type_name(&other)
+                )),
+            },
+            _ => {
+                if let Some(key) = self.script_class_name(ty) {
+                    let ok = match &v {
+                        Value::ScriptObj(rc) => {
+                            let cls = rc.borrow().class.clone();
+                            self.script_is_a(&cls, &key)
+                        }
+                        _ => false,
+                    };
+                    if ok {
+                        Ok(v)
+                    } else {
+                        Err(format!(
+                            "java.lang.ClassCastException: 不能把 {} 转成 {ty}",
+                            type_name(&v)
+                        ))
+                    }
+                } else {
+                    let full = self.resolve_class_name(env, ty);
+                    if java::is_instance(env, &v, &full) {
+                        Ok(v)
+                    } else {
+                        Err(format!(
+                            "java.lang.ClassCastException: 不能把 {} 转成 {ty}",
+                            type_name(&v)
+                        ))
+                    }
+                }
+            }
+        }
+    }
+
+    fn string_method(
+        &mut self,
+        env: &mut JNIEnv,
+        s: &str,
+        name: &str,
+        vals: &[Value],
+    ) -> Result<Value, String> {
+        match name {
+            "length" => Ok(Value::Int(s.chars().count() as i64)),
+            "isEmpty" => Ok(Value::Bool(s.is_empty())),
+            "toString" => Ok(Value::Str(s.to_string())),
+            "toUpperCase" => Ok(Value::Str(s.to_uppercase())),
+            "toLowerCase" => Ok(Value::Str(s.to_lowercase())),
+            "trim" | "strip" => Ok(Value::Str(s.trim().to_string())),
+            "charAt" => {
+                let i = arg_int(vals, 0, "String.charAt")?;
+                match s.chars().nth(i) {
+                    Some(c) => Ok(Value::Char(c)),
+                    None => Err("java.lang.StringIndexOutOfBoundsException".to_string()),
+                }
+            }
+            "toCharArray" => {
+                let chars: Vec<Value> = s.chars().map(Value::Char).collect();
+                Ok(Value::Array(Rc::new(RefCell::new(chars))))
+            }
+            "substring" => {
+                let chars: Vec<char> = s.chars().collect();
+                let start = arg_int(vals, 0, "String.substring")?.min(chars.len());
+                let end = if vals.len() > 1 {
+                    arg_int(vals, 1, "String.substring")?.min(chars.len())
+                } else {
+                    chars.len()
+                };
+                let end = end.max(start);
+                Ok(Value::Str(chars[start..end].iter().collect()))
+            }
+            "indexOf" => {
+                let needle = arg_str(env, vals, 0, "String.indexOf")?;
+                let from = if vals.len() > 1 {
+                    arg_int(vals, 1, "String.indexOf")?
+                } else {
+                    0
+                };
+                let chars: Vec<char> = s.chars().collect();
+                let hay: String = chars[from.min(chars.len())..].iter().collect();
+                match hay.find(&needle) {
+                    Some(byte) => Ok(Value::Int((from + hay[..byte].chars().count()) as i64)),
+                    None => Ok(Value::Int(-1)),
+                }
+            }
+            "lastIndexOf" => {
+                let needle = arg_str(env, vals, 0, "String.lastIndexOf")?;
+                match s.rfind(&needle) {
+                    Some(byte) => Ok(Value::Int(s[..byte].chars().count() as i64)),
+                    None => Ok(Value::Int(-1)),
+                }
+            }
+            "contains" => Ok(Value::Bool(s.contains(&arg_str(env, vals, 0, "String.contains")?))),
+            "startsWith" => {
+                Ok(Value::Bool(s.starts_with(&arg_str(env, vals, 0, "String.startsWith")?)))
+            }
+            "endsWith" => Ok(Value::Bool(
+                s.ends_with(&arg_str(env, vals, 0, "String.endsWith")?),
+            )),
+            // `replace` 是字面量替换；正则版本 `replaceAll`/`replaceFirst`
+            // 交给 Java 的 java.util.regex，保证捕获组、命名组、前瞻等语义一致。
+            "replace" => {
+                let a = arg_str(env, vals, 0, "String.replace")?;
+                let b = arg_str(env, vals, 1, "String.replace")?;
+                Ok(Value::Str(s.replace(a.as_str(), b.as_str())))
+            }
+            "equals" => Ok(Value::Bool(match vals.first() {
+                Some(Value::Str(o)) => s == o,
+                _ => false,
+            })),
+            "equalsIgnoreCase" => Ok(Value::Bool(match vals.first() {
+                Some(Value::Str(o)) => s.eq_ignore_ascii_case(o),
+                _ => false,
+            })),
+            "compareTo" => {
+                let o = arg_str(env, vals, 0, "String.compareTo")?;
+                Ok(Value::Int(match s.cmp(o.as_str()) {
+                    std::cmp::Ordering::Less => -1,
+                    std::cmp::Ordering::Equal => 0,
+                    std::cmp::Ordering::Greater => 1,
+                }))
+            }
+            "concat" => Ok(Value::Str(format!(
+                "{}{}",
+                s,
+                arg_str(env, vals, 0, "String.concat")?
+            ))),
+            _ => java::invoke(env, &Value::Str(s.to_string()), name, vals),
+        }
+    }
+
+    fn char_method(
+        &mut self,
+        env: &mut JNIEnv,
+        c: char,
+        name: &str,
+        vals: &[Value],
+    ) -> Result<Value, String> {
+        match name {
+            "toString" => Ok(Value::Str(c.to_string())),
+            "charValue" => Ok(Value::Char(c)),
+            "equals" => Ok(Value::Bool(match vals.first() {
+                Some(Value::Char(o)) => *o == c,
+                _ => false,
+            })),
+            "compareTo" => {
+                let other = match vals.first() {
+                    Some(Value::Char(o)) => *o as i64,
+                    Some(Value::Int(i)) => *i,
+                    _ => return Err("Character.compareTo 需要字符参数".to_string()),
+                };
+                Ok(Value::Int(c as i64 - other))
+            }
+            _ => java::invoke(env, &Value::Char(c), name, vals),
+        }
+    }
+}

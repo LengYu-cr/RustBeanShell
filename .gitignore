@@ -1,0 +1,12 @@
+*.iml
+.gradle/
+.idea/
+.kotlin/
+build/
+local.properties
+.cxx/
+captures/
+.externalNativeBuild/
+*.jks
+*.keystore
+native/rbsh/target/
