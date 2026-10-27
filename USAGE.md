@@ -264,14 +264,17 @@ print(s.toUpperCase());
 - 脚本数组 ↔ Java 数组双向转换；Java 原地修改（`Arrays.fill`、`Random.nextBytes` 等）会回写到脚本数组
 - 类字面量 `X.class` 得到真实 `java.lang.Class`（`int.class`、`char.class` 等基本类型同样可用）；数组类型也可写：`char[].class`、`int[][].class`、`String[].class`、`java.util.Map.Entry[].class`，可直接传给 `getMethod(...)`，且与 `Class.forName("[C")` 的结果相同
 - 强转支持数组与基本类型数组：`(int[]) obj`、`(char[]) obj` 会校验并保留数组值
+- 数组保留创建时的组件类型，赋值按 Java 协变规则校验：`Object[] a = new String[1]; a[0] = 100;` 抛 `java.lang.ArrayStoreException: java.lang.Integer`，多维数组逐层递归校验（`Object[][] g = new String[1][1]; g[0] = new int[1]` 同样抛错）；`null` 与合法元素正常写入
 - 集合、`Iterable`、`Iterator`、`Map` 可被遍历 / 流式处理
-- 数组也是 `Object`：`length` / `clone` / `toString` 之外还支持 `getClass()`、`hashCode()`、`equals()`。`getClass()` 按元素推断组件类型并支持多维递归（`char[] chars = {'H','i'}` → `[C`，`int[][]` → `[[I`，混合或空数组按 `Object[]`）
+- 数组也是 `Object`：`length` / `clone` / `toString` 之外还支持 `getClass()`、`hashCode()`、`equals()`。`getClass()` 优先用创建/字面量记录的组件类型，缺失时按元素推断并支持多维递归（`char[] chars = {'H','i'}` → `[C`，`int[][]` → `[[I`，混合或空数组按 `Object[]`）
 - 数字字面量区分类型：`1` 是 `int`，`1L` 是 `long`，`1.0f` / `1.0F` 是 `float`，`1.0` / `1.0d` 是 `double`；表达式里出现 `long` 时结果提升为 `long`（`1L + 2` → `3`，装箱为 `java.lang.Long`）
 - 二元数值提升与 Java 一致：任一侧是 `double` 就按 `double` 算（`1.0f + 1.0` → `double`），否则按 `float` 算（`1.0f + 1`、`1.0f + 1L` → `float`）
 - 重载按实参类型择优：脚本方法、顶层同名函数、Java 方法与构造器都支持 `f(int)` / `f(long)` / `f(float)` / `f(Object)` 这类组合，`1L` 精确命中 `long` / `Long` 形参，`1.0f` 精确命中 `float` / `Float` 形参
 - 数值实参与基本类型形参之间会自动拓宽/窄化，`char` 也参与数值重载：`Math.abs('A')` 走 `int` 版本得 `65`，`Math.max('A', 3)` 得 `65`，`Character.toUpperCase(97)` 得 `'A'`
 - 反射调用同样做窄化：`Method.invoke(obj, 123L)` 匹配 `int` 形参时按 `intValue()` 转换，`Constructor.newInstance` 也一样
 - 脚本类不区分可访问性：`Field` / `Method` / `Constructor` 的 `setAccessible`、`isAccessible`、`trySetAccessible` 恒为成功（`isAccessible` 返回 `true`），私有字段可直接 `get` / `set`，私有方法/构造器可直接 `invoke` / `newInstance`
+- `Field` 支持基础类型专用读写：`getInt` / `setInt`、`getLong` / `setLong`、`getShort` / `setShort`、`getByte` / `setByte`、`getFloat` / `setFloat`、`getDouble` / `setDouble`、`getBoolean` / `setBoolean`、`getChar` / `setChar`（脚本类与 Java 类字段都可用）
+- 枚举常量在反射里是 `public static final` 字段：`Status.class.getDeclaredField("OK")` 可拿到，`get(null)` 返回与 `Status.OK` 同一实例，`getDeclaredFields()` 也包含全部常量；脚本类上取不到字段时，`NoSuchFieldException` 的消息会带上类名与可用字段列表
 - 脚本类可以被反射查到：`Class.forName("C")`（含带 `initialize` / `ClassLoader` 的二、三参形式）、`obj.getClass()`、`C.class` 都返回脚本类，`getDeclaredField` / `getDeclaredMethod` / `getDeclaredConstructor` / `isInstance` / `cast` 均可继续链式使用；脚本类没有真实 `Class`，`Array.newInstance(脚本类, n)` 会报明确的「脚本类 X 没有真实 Class」而不是底层的「找不到类」
 - Java 类的字段被 ART 裁剪时给出可操作提示：`Integer.class.getDeclaredField("value")` 仍抛 `NoSuchFieldException`（`catch` 语义不变），但信息变成「`java.lang.Integer 的内部字段 "value" 已被 Android ART 重构、不再对外暴露，取值请用 intValue()`」；其他类（如 `Bundle.mMap`）取不到时提示先用 `getDeclaredFields()` 确认真实字段名，不再出现 `declaration of ... appears in core-oj.jar` 这类底层噪声
 - 运行时错误会带上脚本调用栈：原始信息后面跟若干行 `    at 类.方法()`，由内向外排列（依次覆盖方法、顶层函数、构造器 `<init>`、实例初始化块、静态块 `<clinit>`）；跨 JNI 抛出的异常会转成真实的 `StackTraceElement`，Java / logcat 的栈顶是脚本函数而不是 JNI 帧

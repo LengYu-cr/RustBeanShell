@@ -104,6 +104,48 @@ pub struct Closure {
     pub this_class: Option<String>,
 }
 
+/// 脚本数组：元素列表 + 创建时的组件类型，用于数组协变检查（ArrayStoreException）。
+///
+/// `Deref` 到内部的 `RefCell<Vec<Value>>`，读取/写入元素的既有代码仍可直接 `.borrow()`。
+pub struct ArrayVal {
+    items: RefCell<Vec<Value>>,
+    /// 组件类型（`String`、`String[]` 等）；基本类型数组与来源不明的数组为 None。
+    elem: RefCell<Option<String>>,
+}
+
+impl ArrayVal {
+    pub fn new(items: Vec<Value>) -> Rc<ArrayVal> {
+        Rc::new(ArrayVal {
+            items: RefCell::new(items),
+            elem: RefCell::new(None),
+        })
+    }
+
+    /// 带组件类型的数组（`new T[n]`、`new T[]{...}`）。
+    pub fn typed(items: Vec<Value>, elem: &str) -> Rc<ArrayVal> {
+        Rc::new(ArrayVal {
+            items: RefCell::new(items),
+            elem: RefCell::new(Some(elem.to_string())),
+        })
+    }
+
+    pub fn elem_type(&self) -> Option<String> {
+        self.elem.borrow().clone()
+    }
+
+    pub fn set_elem(&self, elem: &str) {
+        *self.elem.borrow_mut() = Some(elem.to_string());
+    }
+}
+
+impl std::ops::Deref for ArrayVal {
+    type Target = RefCell<Vec<Value>>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.items
+    }
+}
+
 pub struct ClassInfo {
     pub def: ClassDef,
     pub statics: HashMap<String, Value>,
@@ -123,7 +165,7 @@ pub enum Value {
     Str(String),
     Char(char),
     Obj(GlobalRef),
-    Array(Rc<RefCell<Vec<Value>>>),
+    Array(Rc<ArrayVal>),
     ScriptObj(Rc<RefCell<ScriptInstance>>),
     ClassRef(String),
     Lambda(Rc<Closure>),
@@ -298,6 +340,29 @@ fn is_long(v: &Value) -> bool {
     matches!(v, Value::Long(_))
 }
 
+/// `Field.getInt()` 一类基础类型 getter 的数值读取。
+fn field_to_i64(v: &Value) -> Option<i64> {
+    match v {
+        Value::Int(i) | Value::Long(i) => Some(*i),
+        Value::Char(c) => Some(*c as i64),
+        Value::Bool(b) => Some(*b as i64),
+        Value::Float32(f) => Some(*f as i64),
+        Value::Float(f) => Some(*f as i64),
+        _ => None,
+    }
+}
+
+/// `Field.getDouble()` 一类浮点 getter 的数值读取。
+fn field_to_f64(v: &Value) -> Option<f64> {
+    match v {
+        Value::Int(i) | Value::Long(i) => Some(*i as f64),
+        Value::Char(c) => Some(*c as u32 as f64),
+        Value::Float32(f) => Some(*f as f64),
+        Value::Float(f) => Some(*f),
+        _ => None,
+    }
+}
+
 fn type_name(v: &Value) -> &'static str {
     match v {
         Value::Null => "null",
@@ -316,11 +381,56 @@ fn type_name(v: &Value) -> &'static str {
     }
 }
 
+/// 运行时类名，用于异常消息（如 ArrayStoreException）与反射展示。
+fn value_class_name(env: &mut JNIEnv, v: &Value) -> String {
+    match v {
+        Value::Bool(_) => "java.lang.Boolean".to_string(),
+        Value::Int(_) => "java.lang.Integer".to_string(),
+        Value::Long(_) => "java.lang.Long".to_string(),
+        Value::Float(_) => "java.lang.Double".to_string(),
+        Value::Float32(_) => "java.lang.Float".to_string(),
+        Value::Char(_) => "java.lang.Character".to_string(),
+        Value::Str(_) => "java.lang.String".to_string(),
+        Value::Array(a) => array_class_name(a),
+        Value::ScriptObj(rc) => rc.borrow().class.clone(),
+        Value::ClassRef(c) => c.clone(),
+        Value::Obj(_) => {
+            if let Ok(c) = java::invoke(env, v, "getClass", &[]) {
+                if let Ok(Value::Str(s)) = java::invoke(env, &c, "getName", &[]) {
+                    return s;
+                }
+            }
+            "java.lang.Object".to_string()
+        }
+        _ => "java.lang.Object".to_string(),
+    }
+}
+
+/// 归一化类型名：去掉 `java.lang.` 前缀，便于与源码里的简单名比较。
+fn norm_type(t: &str) -> &str {
+    t.strip_prefix("java.lang.").unwrap_or(t)
+}
+
+fn is_primitive_name(t: &str) -> bool {
+    matches!(
+        norm_type(t),
+        "int" | "long" | "short" | "byte" | "char" | "boolean" | "float" | "double" | "void"
+    )
+}
+
 /// 由脚本数组元素推断组件类型，供 `array.getClass()` 构造真实的数组 Class。
-/// 嵌套数组递归推断：`int[][]` 的外层组件是 `int[]`。
-fn array_class_name(items: &[Value]) -> String {
+/// 优先用创建时记录的组件类型；缺失时按元素推断，嵌套数组递归。
+fn array_class_name(arr: &ArrayVal) -> String {
+    if let Some(elem) = arr.elem_type() {
+        return format!("{elem}[]");
+    }
+    format!("{}[]", infer_elem(&arr.borrow()).unwrap_or_else(|| "java.lang.Object".to_string()))
+}
+
+/// 按元素推断组件类型；空数组或类型不一致时回退 `java.lang.Object`。
+pub(crate) fn infer_elem(items: &[Value]) -> Option<String> {
     let mut comp: Option<String> = None;
-    for v in items {
+    for v in items.iter() {
         let n = match v {
             Value::Int(_) => "int".to_string(),
             Value::Long(_) => "long".to_string(),
@@ -329,20 +439,18 @@ fn array_class_name(items: &[Value]) -> String {
             Value::Char(_) => "char".to_string(),
             Value::Bool(_) => "boolean".to_string(),
             Value::Str(_) => "java.lang.String".to_string(),
-            Value::Array(inner) => array_class_name(&inner.borrow()),
+            Value::Array(inner) => array_class_name(inner),
             _ => "java.lang.Object".to_string(),
         };
         match &comp {
             None => comp = Some(n),
-            Some(c) if *c != n => {
-                comp = Some("java.lang.Object".to_string());
-                break;
-            }
+            Some(c) if *c != n => return Some("java.lang.Object".to_string()),
             _ => {}
         }
     }
-    format!("{}[]", comp.unwrap_or_else(|| "java.lang.Object".to_string()))
+    comp
 }
+
 
 /// 把 `a.b.c` 形式的成员链拼成限定名，最左端不是标识符时返回 None。
 fn dotted_path(expr: &Expr) -> Option<String> {
@@ -625,10 +733,11 @@ fn bind_params(scope: &mut ScopeMap, params: &[Param], varargs: bool, args: &[Va
                 );
             } else {
                 let rest: Vec<Value> = args.iter().skip(fixed).cloned().collect();
+                let elem = type_ref_name(&p.ty);
                 scope.insert_typed(
                     p.name.clone(),
                     &p.ty,
-                    Value::Array(Rc::new(RefCell::new(rest))),
+                    Value::Array(ArrayVal::typed(rest, &elem)),
                 );
             }
         }
@@ -681,14 +790,29 @@ fn default_value(elem_type: &str) -> Value {
 
 fn build_array_dims(lens: &[usize], elem_type: &str) -> Value {
     let n = lens[0];
+    let comp = format!("{elem_type}{}", "[]".repeat(lens.len().saturating_sub(1)));
     if lens.len() == 1 {
-        Value::Array(Rc::new(RefCell::new(vec![default_value(elem_type); n])))
+        Value::Array(ArrayVal::typed(
+            vec![default_value(elem_type); n],
+            &comp,
+        ))
     } else {
         let mut items = Vec::with_capacity(n);
         for _ in 0..n {
             items.push(build_array_dims(&lens[1..], elem_type));
         }
-        Value::Array(Rc::new(RefCell::new(items)))
+        Value::Array(ArrayVal::typed(items, &comp))
+    }
+}
+
+/// 给数组字面量补上组件类型，嵌套数组按 `T[]`、`T[][]` 递归。
+fn label_array(v: &Value, elem: &str) {
+    if let Value::Array(a) = v {
+        a.set_elem(elem);
+        let inner = format!("{elem}[]");
+        for it in a.borrow().iter() {
+            label_array(it, &inner);
+        }
     }
 }
 
@@ -1969,7 +2093,7 @@ impl Session {
                             out.push(v);
                         }
                     }
-                    return Ok(Some(Value::Array(Rc::new(RefCell::new(out)))));
+                    return Ok(Some(Value::Array(ArrayVal::typed(out, class))));
                 }
                 "valueOf" => {
                     let want = match vals.first() {
@@ -2964,7 +3088,7 @@ impl Session {
                 for it in items {
                     vals.push(self.eval(env, it)?);
                 }
-                Ok(Value::Array(Rc::new(RefCell::new(vals))))
+                Ok(Value::Array(ArrayVal::new(vals)))
             }
             Expr::Assign(target, value) => {
                 let v = self.eval(env, value)?;
@@ -3260,7 +3384,9 @@ impl Session {
         init: &Option<Box<Expr>>,
     ) -> Result<Value, String> {
         if let Some(init) = init {
-            return self.eval(env, init);
+            let v = self.eval(env, init)?;
+            label_array(&v, elem_type);
+            return Ok(v);
         }
         let mut lens: Vec<usize> = Vec::new();
         for d in dims {
@@ -3282,11 +3408,70 @@ impl Session {
         Ok(build_array_dims(&lens, elem_type))
     }
 
+    /// 判断运行时类型 `from` 能否赋给声明类型 `to`。
+    /// 数组按组件类型递归比较（Java 数组协变），基本类型只认完全相同。
+    fn type_assignable(&mut self, env: &mut JNIEnv, from: &str, to: &str) -> bool {
+        let from = from.trim();
+        let to = to.trim();
+        if from == to {
+            return true;
+        }
+        let (fa, ta) = (from.ends_with("[]"), to.ends_with("[]"));
+        if fa || ta {
+            if !(fa && ta) {
+                return false;
+            }
+            return self.type_assignable(env, &from[..from.len() - 2], &to[..to.len() - 2]);
+        }
+        let (fs, ts) = (norm_type(from), norm_type(to));
+        if fs == ts {
+            return true;
+        }
+        if is_primitive_name(fs) || is_primitive_name(ts) {
+            return false;
+        }
+        if matches!(ts, "Object" | "Cloneable" | "Serializable") {
+            return true;
+        }
+        // 脚本类：沿继承链与接口判断。
+        if let Some(key) = self.script_class_name(to) {
+            return self.script_is_a(from, &key);
+        }
+        if self.classes.contains_key(from) {
+            return self.script_is_a(from, ts) || self.script_is_a(from, to);
+        }
+        // Java 类：交给 Class.isAssignableFrom。
+        let ff = self.resolve_class_name(env, from);
+        let tt = self.resolve_class_name(env, to);
+        java::is_assignable(env, &ff, &tt).unwrap_or(false)
+    }
+
     fn instance_of(&mut self, env: &mut JNIEnv, v: &Value, ty: &str) -> bool {
         if ty.ends_with("[]") {
-            return matches!(v, Value::Array(_));
+            return match v {
+                Value::Array(a) => {
+                    let from = array_class_name(a);
+                    self.type_assignable(env, &from, ty)
+                }
+                _ => false,
+            };
         }
         let simple = ty.rsplit('.').next().unwrap_or(ty);
+        // 反射占位符（@method:/@field:/@ctor:）对应的声明类型。
+        if let Value::ClassRef(c) = v {
+            let want = if c.starts_with("@method:") {
+                Some("Method")
+            } else if c.starts_with("@field:") {
+                Some("Field")
+            } else if c.starts_with("@ctor:") {
+                Some("Constructor")
+            } else {
+                None
+            };
+            if want == Some(simple) || (want.is_some() && simple == "Member") {
+                return true;
+            }
+        }
         match simple {
             "int" | "short" | "byte" | "long" | "Integer" | "Short" | "Byte" | "Long"
             | "Number" => return matches!(v, Value::Int(_) | Value::Long(_) | Value::Char(_)),
@@ -3662,6 +3847,50 @@ impl Session {
         Err(format!("{iface} 没有方法 {name}"))
     }
 
+    /// 读取字段占位符对应的值：实例字段优先，静态字段兜底。
+    fn field_value(
+        &mut self,
+        owner: &str,
+        fname: &str,
+        recv: Option<&Value>,
+    ) -> Result<Value, String> {
+        match recv {
+            Some(Value::ScriptObj(rc)) => {
+                let found = rc.borrow().fields.get(fname).cloned();
+                match found {
+                    Some(v) => Ok(v),
+                    None => self
+                        .get_static(owner, fname)
+                        .ok_or_else(|| format!("{owner} 没有字段 {fname}")),
+                }
+            }
+            _ => self
+                .get_static(owner, fname)
+                .ok_or_else(|| format!("{owner} 没有静态字段 {fname}")),
+        }
+    }
+
+    /// 写入字段占位符对应的值：脚本对象写实例字段，其余写静态字段。
+    fn field_write(
+        &mut self,
+        owner: &str,
+        fname: &str,
+        recv: Option<&Value>,
+        v: Value,
+    ) -> Result<Value, String> {
+        match recv {
+            Some(Value::ScriptObj(rc)) => {
+                rc.borrow_mut().fields.insert(fname.to_string(), v);
+            }
+            _ => {
+                if !self.set_static(owner, fname, v.clone()) {
+                    self.put_static(owner, fname, v);
+                }
+            }
+        }
+        Ok(Value::Null)
+    }
+
     fn invoke_value_method(
         &mut self,
         env: &mut JNIEnv,
@@ -3676,12 +3905,16 @@ impl Session {
                 "length" => Ok(Value::Int(items.borrow().len() as i64)),
                 "clone" => {
                     let copy = items.borrow().clone();
-                    Ok(Value::Array(Rc::new(RefCell::new(copy))))
+                    let out = ArrayVal::new(copy);
+                    if let Some(elem) = items.elem_type() {
+                        out.set_elem(&elem);
+                    }
+                    Ok(Value::Array(out))
                 }
                 "toString" => Ok(Value::Str(display(env, base))),
                 // 数组也是 Object：按元素推断组件类型，返回真实的数组 Class。
                 "getClass" => {
-                    let cname = array_class_name(&items.borrow());
+                    let cname = array_class_name(items);
                     java::class_object(env, &cname)
                 }
                 "hashCode" => Ok(Value::Int(
@@ -3847,9 +4080,10 @@ impl Session {
                         }
                         "getParameterTypes" => {
                             let names = self.method_param_types(env, &owner, &mname);
-                            return Ok(Value::Array(Rc::new(RefCell::new(
+                            return Ok(Value::Array(ArrayVal::typed(
                                 names.into_iter().map(Value::ClassRef).collect(),
-                            ))));
+                                "java.lang.Class",
+                            )));
                         }
                         "getReturnType" => {
                             return Ok(match self.method_return_type(env, &owner, &mname) {
@@ -3885,33 +4119,75 @@ impl Session {
                             Some(Value::ClassRef(o)) => *o == c,
                             _ => false,
                         })),
-                        "get" => match vals.first() {
-                            Some(Value::ScriptObj(rc)) => {
-                                let rc = rc.clone();
-                                let found = rc.borrow().fields.get(&fname).cloned();
-                                match found {
-                                    Some(v) => Ok(v),
-                                    None => self
-                                        .get_static(&owner, &fname)
-                                        .ok_or_else(|| format!("{owner} 没有字段 {fname}")),
-                                }
-                            }
-                            _ => self
-                                .get_static(&owner, &fname)
-                                .ok_or_else(|| format!("{owner} 没有静态字段 {fname}")),
+                        "get" => {
+                            let cur = self.field_value(&owner, &fname, vals.first())?;
+                            Ok(cur)
                         },
+                        // 基础类型专用 getter：按值做数值/字符/布尔转换。
+                        "getInt" | "getShort" | "getByte" | "getLong" | "getFloat" | "getDouble"
+                        | "getBoolean" | "getChar" => {
+                            let cur = self.field_value(&owner, &fname, vals.first())?;
+                            let out = match name {
+                                "getInt" => field_to_i64(&cur).map(|i| Value::Int(i as i32 as i64)),
+                                "getShort" => field_to_i64(&cur).map(|i| Value::Int(i as i16 as i64)),
+                                "getByte" => field_to_i64(&cur).map(|i| Value::Int(i as i8 as i64)),
+                                "getLong" => field_to_i64(&cur).map(Value::Long),
+                                "getFloat" => field_to_f64(&cur).map(|f| Value::Float32(f as f32)),
+                                "getDouble" => field_to_f64(&cur).map(Value::Float),
+                                "getChar" => match cur {
+                                    Value::Char(c) => Some(Value::Char(c)),
+                                    _ => field_to_i64(&cur).map(|i| Value::Char(i as u8 as char)),
+                                },
+                                _ => match cur {
+                                    Value::Bool(b) => Some(Value::Bool(b)),
+                                    _ => field_to_i64(&cur).map(|i| Value::Bool(i != 0)),
+                                },
+                            };
+                            out.ok_or_else(|| {
+                                format!(
+                                    "java.lang.IllegalArgumentException: 无法把字段 {owner}.{fname} 的值按 {} 读取",
+                                    &name[3..]
+                                )
+                            })
+                        }
                         "set" => match (vals.first(), vals.get(1)) {
-                            (Some(Value::ScriptObj(rc)), Some(v)) => {
-                                rc.borrow_mut().fields.insert(fname, v.clone());
-                                Ok(Value::Null)
-                            }
-                            (_, Some(v)) => {
-                                if !self.set_static(&owner, &fname, v.clone()) {
-                                    self.put_static(&owner, &fname, v.clone());
-                                }
-                                Ok(Value::Null)
-                            }
+                            (_, Some(v)) => self.field_write(&owner, &fname, vals.first(), v.clone()),
                             _ => Err("Field.set 需要两个参数".to_string()),
+                        },
+                        // 基础类型专用 setter：统一转成目标类型后写入。
+                        "setInt" | "setShort" | "setByte" | "setLong" | "setFloat" | "setDouble"
+                        | "setBoolean" | "setChar" => match vals.get(1) {
+                            Some(v) if vals.len() >= 2 => {
+                                let conv = match name {
+                                    "setInt" => field_to_i64(v).map(|i| Value::Int(i as i32 as i64)),
+                                    "setShort" => field_to_i64(v).map(|i| Value::Int(i as i16 as i64)),
+                                    "setByte" => field_to_i64(v).map(|i| Value::Int(i as i8 as i64)),
+                                    "setLong" => field_to_i64(v).map(Value::Long),
+                                    "setFloat" => field_to_f64(v).map(|f| Value::Float32(f as f32)),
+                                    "setDouble" => field_to_f64(v).map(Value::Float),
+                                    "setChar" => match v {
+                                        Value::Char(c) => Some(Value::Char(*c)),
+                                        _ => field_to_i64(v).map(|i| Value::Char(i as u8 as char)),
+                                    },
+                                    _ => match v {
+                                        Value::Bool(b) => Some(Value::Bool(*b)),
+                                        _ => field_to_i64(v).map(|i| Value::Bool(i != 0)),
+                                    },
+                                };
+                                match conv {
+                                    Some(v) => self.field_write(
+                                        &owner,
+                                        &fname,
+                                        vals.first(),
+                                        v,
+                                    ),
+                                    None => Err(format!(
+                                        "java.lang.IllegalArgumentException: 无法把参数按 {} 写入字段 {owner}.{fname}",
+                                        &name[3..]
+                                    )),
+                                }
+                            }
+                            _ => Err(format!("Field.{name} 需要两个参数")),
                         },
                         // 字段占位符直接读写内存，不做访问控制，`setAccessible` 视为成功。
                         "setAccessible" => Ok(Value::Null),
@@ -3926,7 +4202,7 @@ impl Session {
                         "newInstance" => self.create_instance(env, &owner, vals),
                         "getDeclaringClass" => Ok(Value::ClassRef(owner)),
                         "getParameterTypes" => {
-                            Ok(Value::Array(Rc::new(RefCell::new(Vec::new()))))
+                            Ok(Value::Array(ArrayVal::typed(Vec::new(), "java.lang.Class")))
                         }
                         "toString" => Ok(Value::Str(format!("{owner}()"))),
                         "hashCode" => Ok(Value::Int(owner.len() as i64 * 31)),
@@ -4007,32 +4283,55 @@ impl Session {
                                 .collect(),
                             None => Vec::new(),
                         };
-                        return Ok(Value::Array(Rc::new(RefCell::new(list))));
+                        return Ok(Value::Array(ArrayVal::typed(list, "java.lang.reflect.Method")));
                     }
                     "getDeclaredFields" | "getFields" => {
                         let list = match self.classes.get(&c) {
-                            Some(info) => info
-                                .def
-                                .fields
-                                .iter()
-                                .map(|f| Value::ClassRef(format!("@field:{c}:{}", f.name)))
-                                .collect(),
+                            Some(info) => {
+                                let mut list: Vec<Value> = info
+                                    .def
+                                    .fields
+                                    .iter()
+                                    .map(|f| Value::ClassRef(format!("@field:{c}:{}", f.name)))
+                                    .collect();
+                                // 枚举常量在 Java 里是 public static final 字段。
+                                list.extend(
+                                    info.def
+                                        .enum_consts
+                                        .iter()
+                                        .map(|e| Value::ClassRef(format!("@field:{c}:{}", e.name))),
+                                );
+                                list
+                            }
                             None => Vec::new(),
                         };
-                        return Ok(Value::Array(Rc::new(RefCell::new(list))));
+                        return Ok(Value::Array(ArrayVal::typed(list, "java.lang.reflect.Field")));
                     }
                     "getDeclaredField" | "getField" => {
                         let fname = match vals.first() {
                             Some(Value::Str(s)) => s.clone(),
                             _ => return Err("字段名必须是字符串".to_string()),
                         };
-                        let known = self
-                            .classes
-                            .get(&c)
-                            .map(|i| i.def.fields.iter().any(|f| f.name == fname))
-                            .unwrap_or(false);
+                        let mut names: Vec<String> = Vec::new();
+                        let known = match self.classes.get(&c) {
+                            Some(info) => {
+                                names.extend(info.def.fields.iter().map(|f| f.name.clone()));
+                                names.extend(info.def.enum_consts.iter().map(|e| e.name.clone()));
+                                names.iter().any(|n| *n == fname)
+                            }
+                            None => false,
+                        };
                         if !known {
-                            return Err(format!("java.lang.NoSuchFieldException: {fname}"));
+                            // 消息里带上类名与可用字段，避免只看到 `NoSuchFieldException: OK`
+                            // 这类与原值同名的消息而误判为读取成功。
+                            return Err(format!(
+                                "java.lang.NoSuchFieldException: {fname}（{c} 中没有该字段；可用字段: {}）",
+                                if names.is_empty() {
+                                    "无".to_string()
+                                } else {
+                                    names.join(", ")
+                                }
+                            ));
                         }
                         return Ok(Value::ClassRef(format!("@field:{c}:{fname}")));
                     }
@@ -4092,7 +4391,7 @@ impl Session {
                                     .unwrap_or_default()
                             }
                         };
-                        return Ok(Value::Array(Rc::new(RefCell::new(list))));
+                        return Ok(Value::Array(ArrayVal::typed(list, "java.lang.Class")));
                     }
                     "getModifiers" => {
                         let script = self.classes.get(&c).map(|info| {
@@ -4220,6 +4519,17 @@ impl Session {
                 let n = as_int(&i).ok_or_else(|| "数组下标必须是整数".to_string())?;
                 match &base {
                     Value::Array(items) => {
+                        // 数组协变：存入的元素必须能赋给创建时声明的组件类型。
+                        if !matches!(val, Value::Null) {
+                            if let Some(elem) = items.elem_type() {
+                                if !self.instance_of(env, &val, &elem) {
+                                    return Err(format!(
+                                        "java.lang.ArrayStoreException: {}",
+                                        value_class_name(env, &val)
+                                    ));
+                                }
+                            }
+                        }
                         let mut items = items.borrow_mut();
                         if n < 0 || n as usize >= items.len() {
                             return Err(format!(
@@ -4610,7 +4920,7 @@ impl Session {
             }
             "toCharArray" => {
                 let chars: Vec<Value> = s.chars().map(Value::Char).collect();
-                Ok(Value::Array(Rc::new(RefCell::new(chars))))
+                Ok(Value::Array(ArrayVal::typed(chars, "char")))
             }
             "substring" => {
                 let chars: Vec<char> = s.chars().collect();

@@ -10,7 +10,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use crate::interp::Value;
+use crate::interp::{infer_elem, ArrayVal, Value};
 
 thread_local! {
     /// 当前线程正在执行的会话句柄，用于给 Java 侧创建 lambda 标记对象。
@@ -480,7 +480,11 @@ fn from_java_inner(env: &mut JNIEnv, obj: JObject) -> Result<Value, String> {
                 // 已经在局部引用帧内，直接递归转换，避免重复开帧
                 items.push(from_java_inner(env, el)?);
             }
-            Ok(Value::Array(Rc::new(RefCell::new(items))))
+            let arr_val = ArrayVal::new(items);
+            if let Some(elem) = infer_elem(&arr_val.borrow()) {
+                arr_val.set_elem(&elem);
+            }
+            Ok(Value::Array(arr_val))
         }
         Kind::Str => {
             let js: JString = obj.into();
