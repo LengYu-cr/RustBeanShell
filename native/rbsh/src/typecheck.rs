@@ -344,10 +344,10 @@ impl<'a, 'local> Ctx<'a, 'local> {
                 Some(p) => p,
                 None => continue,
             };
-            let upper = param.bounds.first();
             match arg {
                 TypeArg::Concrete(a) => {
-                    if let Some(b) = upper {
+                    // 多重边界（`<T extends A & B>`）要求每个上界都满足。
+                    for b in &param.bounds {
                         if let Some(false) = self.assig(a, b) {
                             return Err(format!(
                                 "类型实参 {} 不满足 {} 的上界 {}",
@@ -362,7 +362,7 @@ impl<'a, 'local> Ctx<'a, 'local> {
                     bound: Some(b),
                     upper: true,
                 } => {
-                    if let Some(pb) = upper {
+                    for pb in &param.bounds {
                         if let Some(false) = self.assig(b, pb) {
                             return Err(format!(
                                 "通配符上界 {} 超出 {} 的上界 {}",
@@ -1955,18 +1955,20 @@ impl<'a, 'local> Ctx<'a, 'local> {
         map: &HashMap<String, TypeArg>,
     ) -> Result<(), String> {
         for p in tparams {
-            let bound = match p.bounds.first() {
-                Some(b) => b,
-                None => continue,
-            };
+            if p.bounds.is_empty() {
+                continue;
+            }
             if let Some(TypeArg::Concrete(v)) = map.get(&p.name) {
-                if let Some(false) = self.assig(v, bound) {
-                    return Err(format!(
-                        "推断出的类型 {} 不满足 {} 的上界 {}",
-                        v.display(),
-                        p.name,
-                        bound.display()
-                    ));
+                // 多重边界要求推断出的类型同时满足每个上界。
+                for bound in &p.bounds {
+                    if let Some(false) = self.assig(v, bound) {
+                        return Err(format!(
+                            "推断出的类型 {} 不满足 {} 的上界 {}",
+                            v.display(),
+                            p.name,
+                            bound.display()
+                        ));
+                    }
                 }
             }
         }

@@ -304,6 +304,7 @@ print(new Demo().b);               // 111
 ```
 
 - 实例块里不能 `return` / `break` / `continue`（与 Java 一致）；静态块可读写本类静态成员。
+- 泛型支持多重边界（`<T extends Number & Comparable<T>>`），类、接口、方法上的类型参数都可写 `&` 分隔的多个上界；类型实参需要同时满足**每个**上界，不满足时报「类型实参 X 不满足 T 的上界 Y」。
 
 ### 5.2 module-info
 
