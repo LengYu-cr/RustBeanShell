@@ -3466,7 +3466,8 @@ impl Session {
                         } {
                             let vals = self.eval_args(env, args)?;
                             // `Class.forName` 只能看到 JVM 中的类；脚本类由解释器自行解析。
-                            if name == "forName" && vals.len() == 1 {
+                            // 二参/三参形式（带 initialize、ClassLoader）同样支持，后两参忽略。
+                            if name == "forName" && !vals.is_empty() {
                                 if let Some(Value::Str(cn)) = vals.first() {
                                     let owner = path == "Class"
                                         || self.resolve_class_name(env, &path) == "java.lang.Class";
@@ -3481,6 +3482,16 @@ impl Session {
                                 return Ok(v);
                             }
                             let full = self.resolve_class_name(env, &path);
+                            // 脚本类没有真实 Class，`Array.newInstance` 无从构造，给出明确提示。
+                            if full == "java.lang.reflect.Array" && name == "newInstance" {
+                                if let Some(Value::ClassRef(k)) = vals.first() {
+                                    if self.classes.contains_key(k) {
+                                        return Err(format!(
+                                            "脚本类 {k} 没有真实 Class，无法用 Array.newInstance 创建数组"
+                                        ));
+                                    }
+                                }
+                            }
                             return java::call_static(env, &full, name, &vals);
                         }
                     }

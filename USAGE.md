@@ -272,6 +272,7 @@ print(s.toUpperCase());
 - 数值实参与基本类型形参之间会自动拓宽/窄化，`char` 也参与数值重载：`Math.abs('A')` 走 `int` 版本得 `65`，`Math.max('A', 3)` 得 `65`，`Character.toUpperCase(97)` 得 `'A'`
 - 反射调用同样做窄化：`Method.invoke(obj, 123L)` 匹配 `int` 形参时按 `intValue()` 转换，`Constructor.newInstance` 也一样
 - 脚本类不区分可访问性：`Field` / `Method` / `Constructor` 的 `setAccessible`、`isAccessible`、`trySetAccessible` 恒为成功（`isAccessible` 返回 `true`），私有字段可直接 `get` / `set`，私有方法/构造器可直接 `invoke` / `newInstance`
+- 脚本类可以被反射查到：`Class.forName("C")`（含带 `initialize` / `ClassLoader` 的二、三参形式）、`obj.getClass()`、`C.class` 都返回脚本类，`getDeclaredField` / `getDeclaredMethod` / `getDeclaredConstructor` / `isInstance` / `cast` 均可继续链式使用；脚本类没有真实 `Class`，`Array.newInstance(脚本类, n)` 会报明确的「脚本类 X 没有真实 Class」而不是底层的「找不到类」
 - `int` 运算严格按 32 位补码：溢出环绕（`Integer.MAX_VALUE + 1` → `Integer.MIN_VALUE`）、移位量 mod 32（`1 << 32` → `1`）、`>>>` 只在 32 位内零扩展（`-1 >>> 28` → `15`）；`long` 仍是 64 位（移位量 mod 64）
 - 十六进制/二进制字面量无 `L` 后缀时按 32 位补码解释：`0xFFFFFFFF` 就是 `-1`，`0x80000000` 就是 `Integer.MIN_VALUE`；带 `L` 时按 64 位（`0xFFFFFFFFFFFFFFFFL` 是 `-1L`）
 
