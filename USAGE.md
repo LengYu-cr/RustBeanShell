@@ -288,6 +288,22 @@ print(Color.RED.compareTo(Color.GREEN));// -1
 - `values()` / `valueOf()` 由解释器内置。
 - 枚举 `switch` 的 case 标签既可写全名（`case Color.RED:`），也可像 Java 一样省略类名（`case RED:`）。
 - 脚本类的 `getClass()` 返回脚本类引用（`Value::ClassRef`），`getName()` 得到 `Color$1` 这类脚本名，**不是**真正的 `java.lang.Class`。
+- 类体里支持静态初始化块与实例初始化块，实例块与字段初始化按源码文本顺序交错执行（同 JLS 8.6）：
+
+```java
+class Demo {
+    static final int CONST;
+    static { CONST = 999; }        // 静态块：首次使用类时执行
+    int a = 1;                     // 字段初始化
+    { a = a + 10; }                // 实例块：晚于 a = 1
+    int b = a + 100;               // b = 111
+}
+
+print(Demo.CONST);                 // 999
+print(new Demo().b);               // 111
+```
+
+- 实例块里不能 `return` / `break` / `continue`（与 Java 一致）；静态块可读写本类静态成员。
 
 ### 5.2 module-info
 

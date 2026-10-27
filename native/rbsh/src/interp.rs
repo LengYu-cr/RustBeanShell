@@ -1491,14 +1491,16 @@ impl Session {
         class: &str,
         inst: &Rc<RefCell<ScriptInstance>>,
     ) -> Result<(), String> {
-        let fields: Vec<FieldDef> = match self.classes.get(class) {
-            Some(i) => i
-                .def
-                .fields
-                .iter()
-                .filter(|f| !f.is_static)
-                .cloned()
-                .collect(),
+        let (fields, blocks): (Vec<FieldDef>, Vec<InitBlock>) = match self.classes.get(class) {
+            Some(i) => (
+                i.def
+                    .fields
+                    .iter()
+                    .filter(|f| !f.is_static)
+                    .cloned()
+                    .collect(),
+                i.def.instance_init.clone(),
+            ),
             None => return Ok(()),
         };
         {
@@ -1509,7 +1511,7 @@ impl Session {
         }
         self.class_stack.push(class.to_string());
         self.this_stack.push(Value::ScriptObj(inst.clone()));
-        let r = self.init_instance_fields_body(env, &fields, inst);
+        let r = self.init_instance_fields_body(env, &fields, &blocks, inst);
         self.this_stack.pop();
         self.class_stack.pop();
         r
@@ -1519,16 +1521,34 @@ impl Session {
         &mut self,
         env: &mut JNIEnv,
         fields: &[FieldDef],
+        blocks: &[InitBlock],
         inst: &Rc<RefCell<ScriptInstance>>,
     ) -> Result<(), String> {
-        for f in fields {
+        let mut bi = 0usize;
+        for (i, f) in fields.iter().enumerate() {
+            // 实例块与字段初始化按源码文本顺序交错执行（JLS 8.6）。
+            while bi < blocks.len() && blocks[bi].after_fields <= i {
+                self.exec_init_block(env, &blocks[bi].body)?;
+                bi += 1;
+            }
             if let Some(e) = &f.init {
                 let v = coerce_decl(&f.ty, self.eval(env, e)?);
                 let mut b = inst.borrow_mut();
                 b.fields.insert(f.name.clone(), v);
             }
         }
+        while bi < blocks.len() {
+            self.exec_init_block(env, &blocks[bi].body)?;
+            bi += 1;
+        }
         Ok(())
+    }
+
+    fn exec_init_block(&mut self, env: &mut JNIEnv, body: &[Stmt]) -> Result<(), String> {
+        match self.exec_list(env, body)? {
+            Flow::Normal => Ok(()),
+            _ => Err("实例初始化块中不能使用 return/break/continue".to_string()),
+        }
     }
 
     fn call_ctor_chain(

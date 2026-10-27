@@ -1732,6 +1732,7 @@ impl Parser {
             ctors: Vec::new(),
             enum_consts: Vec::new(),
             static_init: Vec::new(),
+            instance_init: Vec::new(),
             is_record: false,
             components: Vec::new(),
             component_types: Vec::new(),
@@ -1894,6 +1895,7 @@ impl Parser {
             ctors: Vec::new(),
             enum_consts: Vec::new(),
             static_init: Vec::new(),
+            instance_init: Vec::new(),
             is_record: false,
             components: Vec::new(),
             component_types: Vec::new(),
@@ -1949,6 +1951,7 @@ impl Parser {
                         ctors: Vec::new(),
                         enum_consts: Vec::new(),
                         static_init: Vec::new(),
+                        instance_init: Vec::new(),
                         is_record: false,
                         components: Vec::new(),
                         component_types: Vec::new(),
@@ -1988,6 +1991,17 @@ impl Parser {
             if is_static && self.check(P::LBrace) {
                 let stmts = self.parse_block_stmts()?;
                 def.static_init.extend(stmts);
+                continue;
+            }
+
+            // { ... }：实例初始化块（static 块已在上面处理）
+            if self.check(P::LBrace) {
+                let stmts = self.parse_block_stmts()?;
+                let after = def.fields.iter().filter(|f| !f.is_static).count();
+                def.instance_init.push(InitBlock {
+                    after_fields: after,
+                    body: stmts,
+                });
                 continue;
             }
 
@@ -2192,6 +2206,7 @@ impl Parser {
             ctors: Vec::new(),
             enum_consts: Vec::new(),
             static_init: Vec::new(),
+            instance_init: Vec::new(),
             is_record: true,
             components: params.clone(),
             component_types: param_types.clone(),

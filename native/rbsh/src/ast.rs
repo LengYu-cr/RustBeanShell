@@ -226,6 +226,14 @@ pub struct FieldDef {
     pub init: Option<Expr>,
 }
 
+/// `{ ... }` 实例初始化块。`after_fields` 是它之前已声明的实例字段数，
+/// 用于让字段初始化与实例块按源码顺序交错执行（JLS 8.6）。
+#[derive(Debug, Clone)]
+pub struct InitBlock {
+    pub after_fields: usize,
+    pub body: Vec<Stmt>,
+}
+
 #[derive(Debug, Clone)]
 pub struct MethodDef {
     pub name: String,
@@ -266,6 +274,8 @@ pub struct ClassDef {
     pub ctors: Vec<Rc<MethodDef>>,
     pub enum_consts: Vec<EnumConst>,
     pub static_init: Vec<Stmt>,
+    /// `{ ... }` 实例初始化块，按源码顺序与字段初始化交错执行。
+    pub instance_init: Vec<InitBlock>,
     /// record 类型：字段即组件，toString/equals/hashCode 由解释器内建。
     pub is_record: bool,
     pub components: Vec<String>,
