@@ -1,5 +1,7 @@
 package me.lengyu.rbsh.engine
 
+import java.util.concurrent.locks.ReentrantLock
+
 /**
  * JNI 入口，库名 librbsh.so（后续由 rust2so 构建）。
  *
@@ -30,6 +32,54 @@ internal object NativeBsh {
 
     val isLoaded: Boolean
         get() = loadError == null
+
+    /**
+     * 会话闸门：解释器状态（作用域栈、类表、全局变量）只允许一个线程进入。
+     *
+     * 脚本 lambda 被 Java 回调时可能落在任意线程（UI 事件通常是主线程），
+     * 若与 eval 线程同时执行会并发改写同一份状态，实测在 `memcpy` 处 SIGSEGV。
+     * 锁是可重入的：同一线程内的嵌套调用（脚本 → Java → 脚本）不受影响。
+     */
+    private val gate = ReentrantLock()
+
+    /** 串行执行一次 eval。 */
+    fun eval(handle: Long, script: String): Int = gate.locked { nativeEval(handle, script) }
+
+    /** 串行执行一次脚本 lambda 回调。 */
+    fun lambdaCall(handle: Long, lambdaId: Long, method: String, args: Array<Any?>?): Any? =
+        gate.locked { nativeLambdaCall(handle, lambdaId, method, args) }
+
+    /** 串行执行一次脚本对象回调。 */
+    fun scriptCall(handle: Long, scriptId: Long, method: String, args: Array<Any?>?): Any? =
+        gate.locked { nativeScriptCall(handle, scriptId, method, args) }
+
+    /**
+     * 完全让出闸门（含重入层数），返回之后恢复需要的次数。
+     *
+     * 给 `JavaBridge` 的两处「等待别的线程执行脚本」用：
+     * `ui(...)` 等主线程跑完动作，以及 `Thread.sleep` 这类阻塞调用等外部事件；
+     * 若调用方仍握着闸门，被等的脚本回调就进不来，两边互等到超时。
+     */
+    fun releaseGate(): Int {
+        if (!gate.isHeldByCurrentThread) return 0
+        val hold = gate.holdCount
+        repeat(hold) { gate.unlock() }
+        return hold
+    }
+
+    /** 恢复 [releaseGate] 让出的层数。 */
+    fun reacquireGate(hold: Int) {
+        repeat(hold) { gate.lock() }
+    }
+
+    private inline fun <T> ReentrantLock.locked(block: () -> T): T {
+        lock()
+        try {
+            return block()
+        } finally {
+            unlock()
+        }
+    }
 
     external fun nativeCreate(host: BshHost): Long
 
@@ -67,20 +117,20 @@ internal class ScriptHandle(val session: Long, val id: Long) {
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
         return try {
-            NativeBsh.nativeScriptCall(session, id, "equals", arrayOf(other)) as? Boolean ?: false
+            NativeBsh.scriptCall(session, id, "equals", arrayOf(other)) as? Boolean ?: false
         } catch (t: Throwable) {
             false
         }
     }
 
     override fun hashCode(): Int = try {
-        NativeBsh.nativeScriptCall(session, id, "hashCode", emptyArray()) as? Int ?: id.hashCode()
+        NativeBsh.scriptCall(session, id, "hashCode", emptyArray()) as? Int ?: id.hashCode()
     } catch (t: Throwable) {
         id.hashCode()
     }
 
     override fun toString(): String = try {
-        NativeBsh.nativeScriptCall(session, id, "toString", emptyArray()) as? String ?: "ScriptObj"
+        NativeBsh.scriptCall(session, id, "toString", emptyArray()) as? String ?: "ScriptObj"
     } catch (t: Throwable) {
         "ScriptObj"
     }

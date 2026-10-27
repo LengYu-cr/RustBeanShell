@@ -80,21 +80,28 @@ internal object JavaBridge {
             action.run()
             return
         }
-        val latch = CountDownLatch(1)
-        var failure: Throwable? = null
-        Handler(main).post {
-            try {
-                action.run()
-            } catch (t: Throwable) {
-                failure = t
-            } finally {
-                latch.countDown()
+        // 等待期间必须让出解释器闸门：主线程执行 action 里的脚本代码时要重新进入解释器，
+        // 当前线程若仍握着闸门，两边就会互等直到超时（主线程 ANR）。
+        val hold = NativeBsh.releaseGate()
+        try {
+            val latch = CountDownLatch(1)
+            var failure: Throwable? = null
+            Handler(main).post {
+                try {
+                    action.run()
+                } catch (t: Throwable) {
+                    failure = t
+                } finally {
+                    latch.countDown()
+                }
             }
+            if (!latch.await(10, TimeUnit.SECONDS)) {
+                throw IllegalStateException("等待 UI 线程超时")
+            }
+            failure?.let { throw it }
+        } finally {
+            NativeBsh.reacquireGate(hold)
         }
-        if (!latch.await(10, TimeUnit.SECONDS)) {
-            throw IllegalStateException("等待 UI 线程超时")
-        }
-        failure?.let { throw it }
     }
 
     @JvmStatic
@@ -243,12 +250,12 @@ internal object JavaBridge {
                     null -> false
                     p -> true
                     is ScriptHandle -> o.id == id
-                    else -> NativeBsh.nativeScriptCall(
+                    else -> NativeBsh.scriptCall(
                         session, id, "equals", arrayOf(o)
                     ) as? Boolean ?: false
                 }
                 else -> coerce(
-                    NativeBsh.nativeScriptCall(session, id, method.name, args ?: emptyArray()),
+                    NativeBsh.scriptCall(session, id, method.name, args ?: emptyArray()),
                     method.returnType
                 )
             }
@@ -322,7 +329,7 @@ internal object JavaBridge {
                 "equals" -> handle === args?.getOrNull(0)
                 "hashCode" -> handle.id.hashCode()
                 "toString" -> "lambda"
-                else -> NativeBsh.nativeLambdaCall(
+                else -> NativeBsh.lambdaCall(
                     handle.session,
                     handle.id,
                     method.name,
@@ -596,13 +603,63 @@ internal object JavaBridge {
     private fun call(target: Any?, method: Method, args: Array<Any?>): Any? {
         method.isAccessible = true
         val real = prepareArgs(method.parameterTypes, method.isVarArgs, args)
+        // 阻塞调用期间脚本线程不碰解释器状态，先让出闸门，
+        // 其他线程的脚本回调（如 Handler 投递的 Runnable）才能执行。
+        val hold = if (isBlocking(method)) NativeBsh.releaseGate() else 0
         try {
             return method.invoke(target, *real)
         } catch (e: InvocationTargetException) {
             throw e.targetException
         } finally {
+            NativeBsh.reacquireGate(hold)
             syncArraysBack(method.parameterTypes, args, real)
         }
+    }
+
+    /** 会让调用线程挂起的 Java 方法；其余方法执行期间一直握着会话闸门。 */
+    private val BLOCKING_METHODS = setOf(
+        "java.lang.Thread.sleep",
+        "java.lang.Thread.join",
+        "java.lang.Object.wait",
+        "java.lang.Process.waitFor",
+        "java.util.concurrent.Future.get",
+        "java.util.concurrent.CountDownLatch.await",
+        "java.util.concurrent.Semaphore.acquire",
+        "java.util.concurrent.BlockingQueue.take",
+        "java.util.concurrent.BlockingQueue.put",
+        "java.util.concurrent.locks.Lock.lock",
+        "java.util.concurrent.locks.Lock.lockInterruptibly",
+        "java.util.concurrent.locks.Condition.await",
+        "java.util.concurrent.locks.LockSupport.park",
+        "java.util.concurrent.locks.LockSupport.parkNanos",
+        "java.util.concurrent.locks.LockSupport.parkUntil",
+    )
+
+    /** 名称预筛：绝大多数 Java 调用在这里就返回，不必走类层级遍历。 */
+    private val BLOCKING_NAMES = HashSet<String>(32).apply {
+        for (key in BLOCKING_METHODS) add(key.substringAfterLast('.'))
+    }
+
+    private val blockingCache = ConcurrentHashMap<Method, Boolean>()
+
+    private fun isBlocking(method: Method): Boolean {
+        if (method.name !in BLOCKING_NAMES) return false
+        return blockingCache.getOrPut(method) { computeBlocking(method) }
+    }
+
+    private fun computeBlocking(method: Method): Boolean {
+        val key = method.name
+        val pending = ArrayDeque<Class<*>>()
+        pending.addLast(method.declaringClass)
+        val seen = HashSet<Class<*>>()
+        while (pending.isNotEmpty()) {
+            val c = pending.removeLast()
+            if (!seen.add(c)) continue
+            if ("${c.name}.$key" in BLOCKING_METHODS) return true
+            c.superclass?.let { pending.addLast(it) }
+            for (i in c.interfaces) pending.addLast(i)
+        }
+        return false
     }
 
     /** 把 Java 侧原地修改过的数组（如 SecureRandom.nextBytes）写回脚本传入的数组。 */

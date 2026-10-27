@@ -127,7 +127,7 @@ class BshEngine : Closeable {
 
 - 一个 `BshEngine` 对应一个**长期存活会话**：多次 `eval` 之间变量、函数、导入都保留。
 - 需要干净环境时 `close()` 后重新 `create()`。
-- 非线程安全：同一实例不要并发 `eval`。本项目的做法是用 `running` 标志串行化。
+- 非线程安全：同一实例不要并发 `eval`。本项目的做法是用 `running` 标志串行化。脚本回调（lambda、脚本对象）与 `eval` 之间由引擎内部的会话闸门串行化，宿主不需要额外加锁（见 §7.1）。
 - `create` 在 `librbsh.so` 未打包时返回 `null`，原因看 `loadError()`。
 
 ### 3.2 BshHost
@@ -155,7 +155,7 @@ private fun appendConsole(text: String) {
 | 方法 | 说明 |
 | --- | --- |
 | `JavaBridge.activity()` | 返回 `attach` 安装的 Activity（弱引用），未安装时为 `null` |
-| `JavaBridge.ui(Runnable)` | 把动作切到主线程执行，**同步等待**完成，最长 10 秒 |
+| `JavaBridge.ui(Runnable)` | 把动作切到主线程执行，**同步等待**完成，最长 10 秒；等待期间让出解释器闸门，主线程里的脚本代码可以正常回调 |
 
 ---
 
@@ -436,6 +436,31 @@ new AlertDialog.Builder(act)
 - `BshEngine` 同一实例不要并发 eval。
 - `BshHost` 回调要线程安全。
 - Activity 销毁后不要再通过脚本持有的 `activity()` 结果操作 UI。
+
+### 7.1 跨线程回调如何排队
+
+解释器状态（作用域栈、类表、全局变量）只有一份，所以**任何进入解释器的入口都会先拿会话闸门**：`eval`、脚本 lambda 回调、脚本对象回调三者互斥。这修正了此前「子线程 `Handler.post` 脚本回调与 eval 并发执行」在真机上偶发 `SIGSEGV` 的问题。
+
+闸门在这些地方会**暂时让出**，让其他线程的回调得以执行：
+
+- `JavaBridge.ui(...)` 等主线程执行期间（否则两边互等，主线程 ANR）；
+- 脚本调用会阻塞的 Java 方法期间：`Thread.sleep` / `Thread.join` / `Object.wait` / `Future.get` / `CountDownLatch.await` / `Semaphore.acquire` / `BlockingQueue.take|put` / `Lock.lock` / `Condition.await` / `LockSupport.park*` / `Process.waitFor`。
+
+因此这两种写法都能正常工作：
+
+```java
+// 1) 主线程执行，脚本等结果
+JavaBridge.ui(() -> textView.setText("done"));
+
+// 2) 投递到主线程，脚本阻塞等待它们跑完
+Handler h = new Handler(Looper.getMainLooper());
+for (int i = 0; i < 500; i++) h.post(() -> counter[0]++);
+Thread.sleep(200);   // 睡眠期间回调会执行
+```
+
+注意：脚本**纯忙等**（死循环里不断读变量）时不会让出闸门，回调要等 eval 结束后才执行；脚本也**不要在忙等里等回调结果**，否则会等到超时。等待跨线程结果请用 `Thread.sleep`、`Future.get`、`CountDownLatch.await` 这类阻塞调用。
+
+`JavaBridge.ui` 仍然是同步的（超时 10 秒），只是等待期间不再占着闸门。
 
 ---
 

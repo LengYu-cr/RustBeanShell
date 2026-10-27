@@ -22,7 +22,7 @@ class BshEngine private constructor(private var handle: Long) : Closeable {
         var failure: Throwable? = null
         val worker = Thread(null, {
             try {
-                code = NativeBsh.nativeEval(handle, script)
+                code = NativeBsh.eval(handle, script)
             } catch (t: Throwable) {
                 failure = t
             }
