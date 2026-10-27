@@ -317,29 +317,31 @@ fn type_name(v: &Value) -> &'static str {
 }
 
 /// 由脚本数组元素推断组件类型，供 `array.getClass()` 构造真实的数组 Class。
+/// 嵌套数组递归推断：`int[][]` 的外层组件是 `int[]`。
 fn array_class_name(items: &[Value]) -> String {
-    let mut comp: Option<&'static str> = None;
+    let mut comp: Option<String> = None;
     for v in items {
         let n = match v {
-            Value::Int(_) => "int",
-            Value::Long(_) => "long",
-            Value::Float(_) => "double",
-            Value::Float32(_) => "float",
-            Value::Char(_) => "char",
-            Value::Bool(_) => "boolean",
-            Value::Str(_) => "java.lang.String",
-            _ => "java.lang.Object",
+            Value::Int(_) => "int".to_string(),
+            Value::Long(_) => "long".to_string(),
+            Value::Float(_) => "double".to_string(),
+            Value::Float32(_) => "float".to_string(),
+            Value::Char(_) => "char".to_string(),
+            Value::Bool(_) => "boolean".to_string(),
+            Value::Str(_) => "java.lang.String".to_string(),
+            Value::Array(inner) => array_class_name(&inner.borrow()),
+            _ => "java.lang.Object".to_string(),
         };
-        match comp {
+        match &comp {
             None => comp = Some(n),
-            Some(c) if c != n => {
-                comp = Some("java.lang.Object");
+            Some(c) if *c != n => {
+                comp = Some("java.lang.Object".to_string());
                 break;
             }
             _ => {}
         }
     }
-    format!("{}[]", comp.unwrap_or("java.lang.Object"))
+    format!("{}[]", comp.unwrap_or_else(|| "java.lang.Object".to_string()))
 }
 
 /// 把 `a.b.c` 形式的成员链拼成限定名，最左端不是标识符时返回 None。

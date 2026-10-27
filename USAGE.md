@@ -265,7 +265,7 @@ print(s.toUpperCase());
 - 类字面量 `X.class` 得到真实 `java.lang.Class`（`int.class`、`char.class` 等基本类型同样可用）；数组类型也可写：`char[].class`、`int[][].class`、`String[].class`、`java.util.Map.Entry[].class`，可直接传给 `getMethod(...)`，且与 `Class.forName("[C")` 的结果相同
 - 强转支持数组与基本类型数组：`(int[]) obj`、`(char[]) obj` 会校验并保留数组值
 - 集合、`Iterable`、`Iterator`、`Map` 可被遍历 / 流式处理
-- 数组也是 `Object`：`length` / `clone` / `toString` 之外还支持 `getClass()`、`hashCode()`、`equals()`。`getClass()` 按元素推断组件类型（`char[] chars = {'H','i'}` → `[C`，混合或空数组按 `Object[]`）
+- 数组也是 `Object`：`length` / `clone` / `toString` 之外还支持 `getClass()`、`hashCode()`、`equals()`。`getClass()` 按元素推断组件类型并支持多维递归（`char[] chars = {'H','i'}` → `[C`，`int[][]` → `[[I`，混合或空数组按 `Object[]`）
 - 数字字面量区分类型：`1` 是 `int`，`1L` 是 `long`，`1.0f` / `1.0F` 是 `float`，`1.0` / `1.0d` 是 `double`；表达式里出现 `long` 时结果提升为 `long`（`1L + 2` → `3`，装箱为 `java.lang.Long`）
 - 二元数值提升与 Java 一致：任一侧是 `double` 就按 `double` 算（`1.0f + 1.0` → `double`），否则按 `float` 算（`1.0f + 1`、`1.0f + 1L` → `float`）
 - 重载按实参类型择优：脚本方法、顶层同名函数、Java 方法与构造器都支持 `f(int)` / `f(long)` / `f(float)` / `f(Object)` 这类组合，`1L` 精确命中 `long` / `Long` 形参，`1.0f` 精确命中 `float` / `Float` 形参
