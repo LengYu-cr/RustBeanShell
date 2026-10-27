@@ -3840,6 +3840,9 @@ impl Session {
                             return Ok(Value::Int(m as i64));
                         }
                         "isVarArgs" => return Ok(Value::Bool(self.method_is_varargs(&owner, &mname))),
+                        // 反射访问控制：脚本侧本来就不做私有校验，`setAccessible` 视为成功。
+                        "setAccessible" => Ok(Value::Null),
+                        "isAccessible" | "trySetAccessible" => Ok(Value::Bool(true)),
                         _ => Err(format!("Method 没有方法 {name}")),
                     };
                 }
@@ -3888,6 +3891,9 @@ impl Session {
                             }
                             _ => Err("Field.set 需要两个参数".to_string()),
                         },
+                        // 字段占位符直接读写内存，不做访问控制，`setAccessible` 视为成功。
+                        "setAccessible" => Ok(Value::Null),
+                        "isAccessible" | "trySetAccessible" => Ok(Value::Bool(true)),
                         _ => Err(format!("Field 没有方法 {name}")),
                     };
                 }
@@ -3906,6 +3912,8 @@ impl Session {
                             Some(Value::ClassRef(o)) => *o == c,
                             _ => false,
                         })),
+                        "setAccessible" => Ok(Value::Null),
+                        "isAccessible" | "trySetAccessible" => Ok(Value::Bool(true)),
                         _ => Err(format!("Constructor 没有方法 {name}")),
                     };
                 }
@@ -3930,6 +3938,25 @@ impl Session {
                     }
                     "isAnnotationPresent" => return Ok(Value::Bool(false)),
                     "getMethod" => {
+                        let mname = match vals.first() {
+                            Some(Value::Str(s)) => s.clone(),
+                            _ => return Err("方法名必须是字符串".to_string()),
+                        };
+                        let known = if self.classes.contains_key(&c) {
+                            self.has_instance_method(&c, &mname)
+                                || self.has_static_method(&c, &mname)
+                        } else {
+                            let full = self.resolve_class_name(env, &c);
+                            java::has_method(env, &full, &mname)
+                        };
+                        if !known {
+                            return Err(format!(
+                                "java.lang.NoSuchMethodException: {c}.{mname}()"
+                            ));
+                        }
+                        return Ok(Value::ClassRef(format!("@method:{c}:{mname}")));
+                    }
+                    "getDeclaredMethod" => {
                         let mname = match vals.first() {
                             Some(Value::Str(s)) => s.clone(),
                             _ => return Err("方法名必须是字符串".to_string()),
