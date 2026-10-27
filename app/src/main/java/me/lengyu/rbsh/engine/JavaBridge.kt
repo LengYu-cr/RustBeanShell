@@ -113,9 +113,44 @@ internal object JavaBridge {
         if (name == "newInstance" && target is Constructor<*>) {
             return newInstanceReflected(target, args)
         }
+        // ART 会裁掉 JDK / 框架类的内部字段（`Integer.value` 等），原生异常只有一句
+        // 「No field value in class Ljava/lang/Integer;」，这里换成可操作的提示。
+        if (target is Class<*> && (name == "getDeclaredField" || name == "getField")) {
+            val method = findMethod(Class::class.java, name, args)
+                ?: throw IllegalArgumentException("Class 没有可匹配的 $name/${args.size}")
+            try {
+                return call(target, method, args)
+            } catch (t: NoSuchFieldException) {
+                throw fieldLookupError(target, args.firstOrNull() as? String ?: "?", t)
+            }
+        }
         val method = findMethod(target.javaClass, name, args)
             ?: throw IllegalArgumentException("${target.javaClass.name} 没有可匹配的 $name/${args.size}")
         return call(target, method, args)
+    }
+
+    /** ART 隐藏了内部字段的类：反射取不到时告诉脚本该用什么公开方法。 */
+    private val ART_FIELD_HINTS = mapOf(
+        "java.lang.Integer" to "intValue()",
+        "java.lang.Long" to "longValue()",
+        "java.lang.Short" to "shortValue()",
+        "java.lang.Byte" to "byteValue()",
+        "java.lang.Float" to "floatValue()",
+        "java.lang.Double" to "doubleValue()",
+        "java.lang.Boolean" to "booleanValue()",
+        "java.lang.Character" to "charValue()",
+        "java.lang.String" to "toString()",
+    )
+
+    private fun fieldLookupError(
+        cls: Class<*>,
+        fieldName: String,
+        cause: NoSuchFieldException
+    ): NoSuchFieldException {
+        val hint = ART_FIELD_HINTS[cls.name]?.let {
+            "${cls.name} 的内部字段 \"$fieldName\" 已被 Android ART 重构、不再对外暴露，取值请用 $it"
+        } ?: "${cls.name} 没有可反射到的字段 \"$fieldName\"（可能被 ART 裁剪，可先用 getDeclaredFields() 确认真实字段名）"
+        return NoSuchFieldException(hint).apply { initCause(cause) }
     }
 
     /** 反射调用 `Method.invoke`：第一个实参是接收者，其余按被反射方法的形参整理。 */

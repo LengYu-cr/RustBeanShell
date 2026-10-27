@@ -273,6 +273,7 @@ print(s.toUpperCase());
 - 反射调用同样做窄化：`Method.invoke(obj, 123L)` 匹配 `int` 形参时按 `intValue()` 转换，`Constructor.newInstance` 也一样
 - 脚本类不区分可访问性：`Field` / `Method` / `Constructor` 的 `setAccessible`、`isAccessible`、`trySetAccessible` 恒为成功（`isAccessible` 返回 `true`），私有字段可直接 `get` / `set`，私有方法/构造器可直接 `invoke` / `newInstance`
 - 脚本类可以被反射查到：`Class.forName("C")`（含带 `initialize` / `ClassLoader` 的二、三参形式）、`obj.getClass()`、`C.class` 都返回脚本类，`getDeclaredField` / `getDeclaredMethod` / `getDeclaredConstructor` / `isInstance` / `cast` 均可继续链式使用；脚本类没有真实 `Class`，`Array.newInstance(脚本类, n)` 会报明确的「脚本类 X 没有真实 Class」而不是底层的「找不到类」
+- Java 类的字段被 ART 裁剪时给出可操作提示：`Integer.class.getDeclaredField("value")` 仍抛 `NoSuchFieldException`（`catch` 语义不变），但信息变成「`java.lang.Integer 的内部字段 "value" 已被 Android ART 重构、不再对外暴露，取值请用 intValue()`」；其他类（如 `Bundle.mMap`）取不到时提示先用 `getDeclaredFields()` 确认真实字段名，不再出现 `declaration of ... appears in core-oj.jar` 这类底层噪声
 - 运行时错误会带上脚本调用栈：原始信息后面跟若干行 `    at 类.方法()`，由内向外排列（依次覆盖方法、顶层函数、构造器 `<init>`、实例初始化块、静态块 `<clinit>`）；跨 JNI 抛出的异常会转成真实的 `StackTraceElement`，Java / logcat 的栈顶是脚本函数而不是 JNI 帧
 - `int` 运算严格按 32 位补码：溢出环绕（`Integer.MAX_VALUE + 1` → `Integer.MIN_VALUE`）、移位量 mod 32（`1 << 32` → `1`）、`>>>` 只在 32 位内零扩展（`-1 >>> 28` → `15`）；`long` 仍是 64 位（移位量 mod 64）
 - 十六进制/二进制字面量无 `L` 后缀时按 32 位补码解释：`0xFFFFFFFF` 就是 `-1`，`0x80000000` 就是 `Integer.MIN_VALUE`；带 `L` 时按 64 位（`0xFFFFFFFFFFFFFFFFL` 是 `-1L`）
