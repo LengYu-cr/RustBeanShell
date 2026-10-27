@@ -1476,6 +1476,21 @@ impl Parser {
             } else if self.eat(P::LParen) {
                 let args = self.parse_args()?;
                 e = Expr::Call(Box::new(e), args);
+            } else if self.check(P::LBracket) && matches!(self.peek_at(1), Tok::P(P::RBracket)) {
+                // 数组类型的 Class 字面量：`char[].class`、`int[][].class`。
+                let base = match expr_type_name(&e) {
+                    Some(n) if looks_like_type(&n) => n,
+                    _ => return Err(self.err("`[]` 只能跟在类型名后面（如 char[].class）")),
+                };
+                let mut dims = 0usize;
+                while self.check(P::LBracket) && matches!(self.peek_at(1), Tok::P(P::RBracket)) {
+                    self.pos += 2;
+                    dims += 1;
+                }
+                if !(self.eat(P::Dot) && self.eat_ident("class")) {
+                    return Err(self.err("数组类型只能用于 .class 字面量"));
+                }
+                e = Expr::ClassLit(format!("{base}{}", "[]".repeat(dims)));
             } else if self.eat(P::LBracket) {
                 let idx = self.parse_expr()?;
                 self.expect(P::RBracket)?;

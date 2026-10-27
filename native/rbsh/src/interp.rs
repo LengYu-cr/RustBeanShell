@@ -3043,7 +3043,7 @@ impl Session {
             }
             Expr::Cast(ty, inner) => {
                 let v = self.eval(env, inner)?;
-                self.cast_value(env, &ty.raw, v)
+                self.cast_value(env, &type_ref_name(ty), v)
             }
             Expr::InstanceOf(inner, ty, binding) => {
                 let v = self.eval(env, inner)?;
@@ -3098,6 +3098,10 @@ impl Session {
                 None => Err("this/super 只能在实例成员中使用".to_string()),
             },
             Expr::ClassLit(name) => {
+                // `char[].class` / `String[][].class`：交给桥接层按组件类型构造数组 Class。
+                if name.ends_with("[]") {
+                    return java::class_object(env, name);
+                }
                 if let Some(key) = self.script_class_name(name) {
                     Ok(Value::ClassRef(key))
                 } else {

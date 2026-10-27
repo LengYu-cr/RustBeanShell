@@ -4,6 +4,7 @@ import android.app.Activity
 import android.os.Handler
 import android.os.Looper
 import java.lang.ref.WeakReference
+import java.lang.reflect.Constructor
 import java.lang.reflect.Field
 import java.lang.reflect.GenericArrayType
 import java.lang.reflect.InvocationTargetException
@@ -98,9 +99,40 @@ internal object JavaBridge {
 
     @JvmStatic
     fun invoke(target: Any, name: String, args: Array<Any?>): Any? {
+        // `Method.invoke(obj, ...)` / `Constructor.newInstance(...)`：脚本里的数组统一装箱成
+        // Object[]，若按 `Object...` 直接摊开，`char[]`、`int[]` 这类基本类型数组会被拆成
+        // 多个实参。这里改用被反射成员自身的形参类型做匹配，语义与直接调用一致。
+        if (name == "invoke" && target is Method) return invokeReflected(target, args)
+        if (name == "newInstance" && target is Constructor<*>) {
+            return newInstanceReflected(target, args)
+        }
         val method = findMethod(target.javaClass, name, args)
             ?: throw IllegalArgumentException("${target.javaClass.name} 没有可匹配的 $name/${args.size}")
         return call(target, method, args)
+    }
+
+    /** 反射调用 `Method.invoke`：第一个实参是接收者，其余按被反射方法的形参整理。 */
+    private fun invokeReflected(m: Method, args: Array<Any?>): Any? {
+        val receiver = args.getOrNull(0)
+        val actual = if (args.size > 1) args.copyOfRange(1, args.size) else emptyArray()
+        try {
+            m.isAccessible = true
+            val real = prepareArgs(m.parameterTypes, m.isVarArgs, actual)
+            return m.invoke(receiver, *real)
+        } catch (e: InvocationTargetException) {
+            throw e.targetException
+        }
+    }
+
+    /** 反射调用 `Constructor.newInstance`：实参按构造器形参整理。 */
+    private fun newInstanceReflected(ctor: Constructor<*>, args: Array<Any?>): Any {
+        try {
+            ctor.isAccessible = true
+            val real = prepareArgs(ctor.parameterTypes, ctor.isVarArgs, args)
+            return ctor.newInstance(*real)
+        } catch (e: InvocationTargetException) {
+            throw e.targetException
+        }
     }
 
     @JvmStatic
@@ -895,6 +927,21 @@ internal object JavaBridge {
     private fun resolveClass(name: String): Class<*>? {
         val cached = classCache[name]
         if (cached != null) return if (cached === NONE) null else cached as Class<*>
+        // 数组类型：`char[]`、`String[][]`、`Map.Entry[]`，逐维解析组件类型再构造数组 Class。
+        if (name.endsWith("[]")) {
+            var base = name
+            var dims = 0
+            while (base.endsWith("[]")) {
+                base = base.dropLast(2)
+                dims++
+            }
+            var cls = resolveClass(base)
+            if (cls != null) {
+                repeat(dims) { cls = java.lang.reflect.Array.newInstance(cls!!, 0).javaClass }
+            }
+            classCache[name] = cls ?: NONE
+            return cls
+        }
         val primitive = when (name) {
             "boolean" -> Boolean::class.javaPrimitiveType
             "byte" -> Byte::class.javaPrimitiveType
@@ -933,5 +980,19 @@ internal object JavaBridge {
             idx = name.lastIndexOf('.', idx - 1)
         }
         return null
+    }
+
+    /** 解析 `[L...;` 形式的数组描述符：先解析组件类型，再逐维构造数组 Class。 */
+    private fun arrayClassOrNull(desc: String): Class<*>? {
+        val dims = desc.takeWhile { it == '[' }.length
+        val rest = desc.substring(dims)
+        val component = if (rest.length > 2 && rest.startsWith("L") && rest.endsWith(";")) {
+            rest.substring(1, rest.length - 1)
+        } else {
+            return null
+        }
+        var cls = forNameOrNull(component) ?: return null
+        repeat(dims) { cls = java.lang.reflect.Array.newInstance(cls, 0).javaClass }
+        return cls
     }
 }

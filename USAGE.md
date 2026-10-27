@@ -248,6 +248,8 @@ print(s.toUpperCase());
 - 全限定名直接调用静态成员：`java.lang.Integer.parseInt("12")`、`java.lang.Integer.MAX_VALUE`
 - 脚本 lambda / 方法引用自动包装成 Java 函数式接口
 - 脚本数组 ↔ Java 数组双向转换；Java 原地修改（`Arrays.fill`、`Random.nextBytes` 等）会回写到脚本数组
+- 类字面量 `X.class` 得到真实 `java.lang.Class`（`int.class`、`char.class` 等基本类型同样可用）；数组类型也可写：`char[].class`、`int[][].class`、`String[].class`、`java.util.Map.Entry[].class`，可直接传给 `getMethod(...)`，且与 `Class.forName("[C")` 的结果相同
+- 强转支持数组与基本类型数组：`(int[]) obj`、`(char[]) obj` 会校验并保留数组值
 - 集合、`Iterable`、`Iterator`、`Map` 可被遍历 / 流式处理
 - 数字字面量区分类型：`1` 是 `int`，`1L` 是 `long`，`1.0f` / `1.0F` 是 `float`，`1.0` / `1.0d` 是 `double`；表达式里出现 `long` 时结果提升为 `long`（`1L + 2` → `3`，装箱为 `java.lang.Long`）
 - 二元数值提升与 Java 一致：任一侧是 `double` 就按 `double` 算（`1.0f + 1.0` → `double`），否则按 `float` 算（`1.0f + 1`、`1.0f + 1L` → `float`）
