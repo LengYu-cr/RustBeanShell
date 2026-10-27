@@ -316,6 +316,32 @@ fn type_name(v: &Value) -> &'static str {
     }
 }
 
+/// 由脚本数组元素推断组件类型，供 `array.getClass()` 构造真实的数组 Class。
+fn array_class_name(items: &[Value]) -> String {
+    let mut comp: Option<&'static str> = None;
+    for v in items {
+        let n = match v {
+            Value::Int(_) => "int",
+            Value::Long(_) => "long",
+            Value::Float(_) => "double",
+            Value::Float32(_) => "float",
+            Value::Char(_) => "char",
+            Value::Bool(_) => "boolean",
+            Value::Str(_) => "java.lang.String",
+            _ => "java.lang.Object",
+        };
+        match comp {
+            None => comp = Some(n),
+            Some(c) if c != n => {
+                comp = Some("java.lang.Object");
+                break;
+            }
+            _ => {}
+        }
+    }
+    format!("{}[]", comp.unwrap_or("java.lang.Object"))
+}
+
 /// 把 `a.b.c` 形式的成员链拼成限定名，最左端不是标识符时返回 None。
 fn dotted_path(expr: &Expr) -> Option<String> {
     match expr {
@@ -3629,6 +3655,21 @@ impl Session {
                     Ok(Value::Array(Rc::new(RefCell::new(copy))))
                 }
                 "toString" => Ok(Value::Str(display(env, base))),
+                // 数组也是 Object：按元素推断组件类型，返回真实的数组 Class。
+                "getClass" => {
+                    let cname = array_class_name(&items.borrow());
+                    java::class_object(env, &cname)
+                }
+                "hashCode" => Ok(Value::Int(
+                    (Rc::as_ptr(items) as usize as i64 as i32) as i64,
+                )),
+                "equals" => {
+                    let same = match vals.first() {
+                        Some(Value::Array(o)) => Rc::ptr_eq(items, o),
+                        _ => false,
+                    };
+                    Ok(Value::Bool(same))
+                }
                 _ => Err(format!("数组不支持方法 {name}")),
             },
             Value::Obj(_) => java::invoke(env, base, name, vals),
