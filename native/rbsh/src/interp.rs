@@ -2964,7 +2964,7 @@ impl Session {
                 match op {
                     UnOp::Not => Ok(Value::Bool(!v.truthy())),
                     UnOp::Neg => match &v {
-                        Value::Int(i) => Ok(Value::Int(i.wrapping_neg())),
+                        Value::Int(i) => Ok(Value::Int(((*i as i32).wrapping_neg()) as i64)),
                         Value::Long(i) => Ok(Value::Long(i.wrapping_neg())),
                         Value::Float(f) => Ok(Value::Float(-f)),
                         Value::Float32(f) => Ok(Value::Float32(-f)),
@@ -2981,7 +2981,7 @@ impl Session {
                         Some(i) => Ok(if is_long(&v) {
                             Value::Long(!i)
                         } else {
-                            Value::Int(!i)
+                            Value::Int((!((i as i32)) as i64))
                         }),
                         None => Err(format!("不能对 {} 取反", type_name(&v))),
                     },
@@ -3139,7 +3139,9 @@ impl Session {
             } => {
                 let old = self.eval(env, target)?;
                 let new = match &old {
-                    Value::Int(i) => Value::Int(i.wrapping_add(*delta)),
+                    Value::Int(i) => {
+                        Value::Int(((*i as i32).wrapping_add(*delta as i32)) as i64)
+                    }
                     Value::Long(i) => Value::Long(i.wrapping_add(*delta)),
                     Value::Float(f) => Value::Float(*f + *delta as f64),
                     Value::Float32(f) => Value::Float32(*f + *delta as f32),
@@ -4279,8 +4281,9 @@ impl Session {
     fn arith(&mut self, op: BinOp, l: &Value, r: &Value) -> Result<Value, String> {
         if let (Some(a), Some(b)) = (int_operand(l), int_operand(r)) {
             // Java 二元数值提升：任一操作数为 long 时结果也是 long。
+            // int 运算按 32 位补码环绕，与 JLS 一致（`Integer.MAX_VALUE + 1` 得 MIN_VALUE）。
             let long = is_long(l) || is_long(r);
-            let num = |n: i64| if long { Value::Long(n) } else { Value::Int(n) };
+            let num = |n: i64| if long { Value::Long(n) } else { Value::Int(n as i32 as i64) };
             return match op {
                 BinOp::Sub => Ok(num(a.wrapping_sub(b))),
                 BinOp::Mul => Ok(num(a.wrapping_mul(b))),
@@ -4301,9 +4304,15 @@ impl Session {
                 BinOp::BitAnd => Ok(num(a & b)),
                 BinOp::BitOr => Ok(num(a | b)),
                 BinOp::BitXor => Ok(num(a ^ b)),
-                BinOp::Shl => Ok(num(a.wrapping_shl((b as u32) & 63))),
-                BinOp::Shr => Ok(num(((a as i64) >> ((b as u32) & 63)) as i64)),
-                BinOp::ShrU => Ok(num(((a as u64) >> ((b as u32) & 63)) as i64)),
+                // 移位量按位宽取模：int 用低 5 位，long 用低 6 位。
+                BinOp::Shl => Ok(num(a.wrapping_shl((b as u32) & if long { 63 } else { 31 }))),
+                BinOp::Shr => Ok(num(a >> ((b as u32) & if long { 63 } else { 31 }))),
+                BinOp::ShrU => Ok(if long {
+                    Value::Long(((a as u64) >> ((b as u32) & 63)) as i64)
+                } else {
+                    // int 的 `>>>` 只在 32 位内零扩展：`-1 >>> 28` 是 15，不是 64 位的巨大数。
+                    Value::Int((((a as u32) >> ((b as u32) & 31)) as i32) as i64)
+                }),
                 _ => Ok(num(a.wrapping_add(b))),
             };
         }

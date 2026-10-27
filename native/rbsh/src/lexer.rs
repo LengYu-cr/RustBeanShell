@@ -310,10 +310,26 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, String> {
                     i += 1;
                 }
                 let text: String = chars[hs..i].iter().filter(|ch| **ch != '_').collect();
-                let v = i64::from_str_radix(&text, 16)
+                // 十六进制字面量可带 `L` 后缀；`0xFFFFFFFFFFFFFFFFL` 是 -1L。
+                let mut is_long = false;
+                if i < chars.len() && matches!(chars[i], 'l' | 'L') {
+                    is_long = true;
+                    i += 1;
+                }
+                let v = u64::from_str_radix(&text, 16)
                     .map_err(|_| format!("第 {line} 行: 非法十六进制数字"))?;
+                let tok = if is_long {
+                    Tok::Long(v as i64)
+                } else {
+                    // 无后缀时按 32 位补码解释：`0xFFFFFFFF` 是 int 的 -1。
+                    Tok::Int(if v <= u32::MAX as u64 {
+                        (v as u32) as i32 as i64
+                    } else {
+                        v as i64
+                    })
+                };
                 out.push(Token {
-                    tok: Tok::Int(v),
+                    tok,
                     line: start_line,
                 });
                 continue;
@@ -325,10 +341,24 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, String> {
                     i += 1;
                 }
                 let text: String = chars[bs..i].iter().filter(|ch| **ch != '_').collect();
-                let v = i64::from_str_radix(&text, 2)
+                let mut is_long = false;
+                if i < chars.len() && matches!(chars[i], 'l' | 'L') {
+                    is_long = true;
+                    i += 1;
+                }
+                let v = u64::from_str_radix(&text, 2)
                     .map_err(|_| format!("第 {line} 行: 非法二进制数字"))?;
+                let tok = if is_long {
+                    Tok::Long(v as i64)
+                } else {
+                    Tok::Int(if v <= u32::MAX as u64 {
+                        (v as u32) as i32 as i64
+                    } else {
+                        v as i64
+                    })
+                };
                 out.push(Token {
-                    tok: Tok::Int(v),
+                    tok,
                     line: start_line,
                 });
                 continue;
