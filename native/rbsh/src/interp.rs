@@ -1495,7 +1495,8 @@ impl Session {
         }
         // 4) static { ... }
         if !def.static_init.is_empty() {
-            let _ = self.exec_list(env, &def.static_init)?;
+            self.exec_list(env, &def.static_init)
+                .map_err(|e| format!("{e}\n    at {class}.<clinit>"))?;
         }
         Ok(())
     }
@@ -1555,7 +1556,9 @@ impl Session {
         }
         self.class_stack.push(class.to_string());
         self.this_stack.push(Value::ScriptObj(inst.clone()));
-        let r = self.init_instance_fields_body(env, &fields, &blocks, inst);
+        let r = self
+            .init_instance_fields_body(env, &fields, &blocks, inst)
+            .map_err(|e| format!("{e}\n    at {class}.<instance init>"));
         self.this_stack.pop();
         self.class_stack.pop();
         r
@@ -1652,7 +1655,9 @@ impl Session {
         self.scopes.push(scope);
         self.this_stack.push(this.clone());
         self.class_stack.push(owner.to_string());
-        let r = self.exec_ctor_body(env, owner, this, &m.body);
+        let r = self
+            .exec_ctor_body(env, owner, this, &m.body)
+            .map_err(|e| format!("{e}\n    at {owner}.<init>()"));
         self.class_stack.pop();
         self.this_stack.pop();
         self.scopes.pop();
@@ -1746,7 +1751,9 @@ impl Session {
         self.scopes.push(scope);
         self.this_stack.push(this.clone());
         self.class_stack.push(owner.to_string());
-        let r = self.exec_list(env, &m.body);
+        let r = self
+            .exec_list(env, &m.body)
+            .map_err(|e| format!("{e}\n    at {owner}.{}()", m.name));
         self.class_stack.pop();
         self.this_stack.pop();
         self.scopes.pop();
@@ -1774,7 +1781,9 @@ impl Session {
         bind_params(&mut scope, &m.params, m.varargs, args);
         self.scopes.push(scope);
         self.class_stack.push(owner.to_string());
-        let r = self.exec_list(env, &m.body);
+        let r = self
+            .exec_list(env, &m.body)
+            .map_err(|e| format!("{e}\n    at {owner}.{}()", m.name));
         self.class_stack.pop();
         self.scopes.pop();
         self.leave();
@@ -1798,7 +1807,9 @@ impl Session {
         let mut scope = ScopeMap::default();
         bind_params(&mut scope, &f.params, f.varargs, args);
         self.scopes.push(scope);
-        let r = self.exec_list(env, &f.body);
+        let r = self
+            .exec_list(env, &f.body)
+            .map_err(|e| format!("{e}\n    at {}()", f.name));
         self.scopes.pop();
         self.leave();
         match r? {

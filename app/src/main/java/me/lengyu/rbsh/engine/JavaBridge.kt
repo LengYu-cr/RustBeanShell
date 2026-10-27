@@ -882,6 +882,28 @@ internal object JavaBridge {
         else -> type
     }
 
+    /**
+     * 把解释器返回的多行错误转成带脚本栈帧的异常。
+     * 消息形如 `原因\n    at 类.方法()`，`at` 行会被解析成 [StackTraceElement]，
+     * 这样 logcat 的栈顶就是脚本函数，而不是底层的 JNI / newInstance0 帧。
+     */
+    @JvmStatic
+    fun scriptException(message: String): RuntimeException {
+        val exc = RuntimeException(message)
+        val frames = ArrayList<StackTraceElement>()
+        for (line in message.split('\n')) {
+            val text = line.trim()
+            if (!text.startsWith("at ")) continue
+            val name = text.substring(3).trim().substringBefore('(')
+            if (name.isEmpty()) continue
+            val cls = name.substringBefore('.')
+            val method = name.substringAfter('.', "<unknown>")
+            frames.add(StackTraceElement(cls, method, null, -1))
+        }
+        if (frames.isNotEmpty()) exc.stackTrace = frames.toTypedArray()
+        return exc
+    }
+
     private fun coerce(value: Any?, type: Class<*>): Any? {
         if (value == null) return null
         // 脚本 lambda → 接口代理

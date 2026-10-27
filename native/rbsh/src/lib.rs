@@ -25,6 +25,25 @@ const RET_BAD_HANDLE: jint = 1;
 const RET_ERROR: jint = 2;
 const RET_PANIC: jint = 3;
 
+/// 把脚本错误抛给宿主。消息里的 `at 帧` 行经 `JavaBridge.scriptException`
+/// 转成真实的 `StackTraceElement`，让 Java / logcat 的栈顶是脚本函数。
+fn throw_script_error(env: &mut JNIEnv, msg: String) {
+    if let Ok(interp::Value::Obj(g)) = java::call_static(
+        env,
+        "me.lengyu.rbsh.engine.JavaBridge",
+        "scriptException",
+        &[interp::Value::Str(msg.clone())],
+    ) {
+        if let Ok(local) = env.new_local_ref(&g) {
+            let th = jni::objects::JThrowable::from(local);
+            if env.throw(th).is_ok() {
+                return;
+            }
+        }
+    }
+    let _ = env.throw_new("java/lang/RuntimeException", msg);
+}
+
 #[no_mangle]
 pub extern "system" fn Java_me_lengyu_rbsh_engine_NativeBsh_nativeCreate(
     env: JNIEnv,
@@ -118,7 +137,7 @@ pub extern "system" fn Java_me_lengyu_rbsh_engine_NativeBsh_nativeLambdaCall(
     match outcome {
         Ok(Ok(raw)) => raw,
         Ok(Err(msg)) => {
-            let _ = env.throw_new("java/lang/RuntimeException", msg);
+            throw_script_error(&mut env, msg);
             std::ptr::null_mut()
         }
         Err(_) => {
@@ -169,7 +188,7 @@ pub extern "system" fn Java_me_lengyu_rbsh_engine_NativeBsh_nativeScriptCall(
     match outcome {
         Ok(Ok(raw)) => raw,
         Ok(Err(msg)) => {
-            let _ = env.throw_new("java/lang/RuntimeException", msg);
+            throw_script_error(&mut env, msg);
             std::ptr::null_mut()
         }
         Err(_) => {
