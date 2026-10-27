@@ -268,6 +268,8 @@ print(s.toUpperCase());
 - 数字字面量区分类型：`1` 是 `int`，`1L` 是 `long`，`1.0f` / `1.0F` 是 `float`，`1.0` / `1.0d` 是 `double`；表达式里出现 `long` 时结果提升为 `long`（`1L + 2` → `3`，装箱为 `java.lang.Long`）
 - 二元数值提升与 Java 一致：任一侧是 `double` 就按 `double` 算（`1.0f + 1.0` → `double`），否则按 `float` 算（`1.0f + 1`、`1.0f + 1L` → `float`）
 - 重载按实参类型择优：脚本方法、顶层同名函数、Java 方法与构造器都支持 `f(int)` / `f(long)` / `f(float)` / `f(Object)` 这类组合，`1L` 精确命中 `long` / `Long` 形参，`1.0f` 精确命中 `float` / `Float` 形参
+- 数值实参与基本类型形参之间会自动拓宽/窄化，`char` 也参与数值重载：`Math.abs('A')` 走 `int` 版本得 `65`，`Math.max('A', 3)` 得 `65`，`Character.toUpperCase(97)` 得 `'A'`
+- 反射调用同样做窄化：`Method.invoke(obj, 123L)` 匹配 `int` 形参时按 `intValue()` 转换，`Constructor.newInstance` 也一样
 - `int` 运算严格按 32 位补码：溢出环绕（`Integer.MAX_VALUE + 1` → `Integer.MIN_VALUE`）、移位量 mod 32（`1 << 32` → `1`）、`>>>` 只在 32 位内零扩展（`-1 >>> 28` → `15`）；`long` 仍是 64 位（移位量 mod 64）
 - 十六进制/二进制字面量无 `L` 后缀时按 32 位补码解释：`0xFFFFFFFF` 就是 `-1`，`0x80000000` 就是 `Integer.MIN_VALUE`；带 `L` 时按 64 位（`0xFFFFFFFFFFFFFFFFL` 是 `-1L`）
 

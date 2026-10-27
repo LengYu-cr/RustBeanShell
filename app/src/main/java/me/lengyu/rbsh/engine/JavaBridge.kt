@@ -845,7 +845,18 @@ internal object JavaBridge {
                     Float::class.javaObjectType,
                     Int::class.javaObjectType,
                     Short::class.javaObjectType,
-                    Byte::class.javaObjectType -> 3
+                    Byte::class.javaObjectType,
+                    Character::class.javaObjectType -> 3
+                    else -> -1
+                }
+            }
+            // char 实参可以拓宽成 int / long / float / double 形参（JLS 5.1.2）。
+            if (arg is Char) {
+                return when (boxed) {
+                    Long::class.javaObjectType,
+                    Double::class.javaObjectType,
+                    Float::class.javaObjectType,
+                    Int::class.javaObjectType -> 3
                     else -> -1
                 }
             }
@@ -908,6 +919,18 @@ internal object JavaBridge {
                 Short::class.javaPrimitiveType, Short::class.javaObjectType -> value.toShort()
                 Byte::class.javaPrimitiveType, Byte::class.javaObjectType -> value.toByte()
                 Char::class.javaPrimitiveType, Char::class.javaObjectType -> value.toInt().toChar()
+                else -> value
+            }
+        }
+        // char 实参拓宽成数值形参（`Math.abs('A')`）。
+        if (value is Char) {
+            return when (type) {
+                Int::class.javaPrimitiveType, Int::class.javaObjectType -> value.code
+                Long::class.javaPrimitiveType, Long::class.javaObjectType -> value.code.toLong()
+                Float::class.javaPrimitiveType, Float::class.javaObjectType -> value.code.toFloat()
+                Double::class.javaPrimitiveType, Double::class.javaObjectType -> value.code.toDouble()
+                Short::class.javaPrimitiveType, Short::class.javaObjectType -> value.code.toShort()
+                Byte::class.javaPrimitiveType, Byte::class.javaObjectType -> value.code.toByte()
                 else -> value
             }
         }
