@@ -195,6 +195,20 @@ override fun onCleared() {
 
 核心写法在本项目真机验证过；下面是常用形态。
 
+顶层脚本等价于一个实例方法体，`this` 指向脚本自身对象（打印为 `script`）：
+`this.x` 读写顶层变量，`this.f()` 等价于调用顶层函数 `f()`。`super` 在顶层仍不可用。
+
+```java
+int g = 10;
+void bump() { g = g + 1; }
+
+print(this.g);   // 10
+this.g = 20;     // 等价于 g = 20
+this.bump();     // 等价于 bump()
+print(this);     // script
+```
+
+
 ```java
 // 注释用 //
 int a = 40;

@@ -88,6 +88,9 @@ impl Scope {
 
 type ScopeMap = Scope;
 
+/// 脚本自身对象的类名：顶层 `this` 指向它，`this.x` 直接读写顶层变量。
+const SCRIPT_THIS: &str = "<script>";
+
 pub struct ScriptInstance {
     pub class: String,
     pub fields: HashMap<String, Value>,
@@ -186,6 +189,8 @@ pub struct Session {
     depth: usize,
     /// 脚本 lambda 注册表：Java 侧回调时按指针 id 查找闭包。
     lambdas: HashMap<usize, Rc<Closure>>,
+    /// 脚本自身对象：顶层 `this` 指向它，多次 eval 之间保持同一实例。
+    script_this: Rc<RefCell<ScriptInstance>>,
 }
 
 // ---------------------------------------------------------------- 基础工具
@@ -384,6 +389,9 @@ fn display(env: &mut JNIEnv, v: &Value) -> String {
                     b.fields.get("__name").cloned(),
                 )
             };
+            if class == SCRIPT_THIS {
+                return "script".to_string();
+            }
             match name {
                 Some(Value::Str(s)) => s,
                 _ => format!("{}@{:x}", class, Rc::as_ptr(rc) as usize),
@@ -690,6 +698,10 @@ impl Session {
             last_value: Value::Null,
             depth: 0,
             lambdas: HashMap::new(),
+            script_this: Rc::new(RefCell::new(ScriptInstance {
+                class: SCRIPT_THIS.to_string(),
+                fields: HashMap::new(),
+            })),
         }
     }
 
@@ -715,8 +727,12 @@ impl Session {
                 _ => {}
             }
         }
-        // 直接在顶层作用域执行：多次 eval 之间变量与函数都保留
-        let _ = self.exec_list(env, &stmts)?;
+        // 直接在顶层作用域执行：多次 eval 之间变量与函数都保留。
+        // 顶层 `this` 指向脚本自身对象（与 BeanShell 的 bsh.This 一致）。
+        self.this_stack.push(Value::ScriptObj(self.script_this.clone()));
+        let r = self.exec_list(env, &stmts);
+        self.this_stack.pop();
+        r?;
         Ok(())
     }
 
@@ -1772,6 +1788,9 @@ impl Session {
             let b = inst.borrow();
             (b.class.clone(), b.fields.get("__name").cloned())
         };
+        if class == SCRIPT_THIS {
+            return "script".to_string();
+        }
         if let Some((owner, m)) = self.find_method_owner(env, &class, "toString", &[]) {
             if m.params.is_empty() {
                 let this = Value::ScriptObj(inst.clone());
@@ -2110,6 +2129,30 @@ impl Session {
         if let Some(scope) = self.scopes.last_mut() {
             scope.insert_typed(name.to_string(), ty, v);
         }
+    }
+
+    /// 读取顶层脚本变量（顶层 `this.x` 使用）。
+    fn global_get(&self, name: &str) -> Option<Value> {
+        self.scopes.first().and_then(|s| s.get(name).cloned())
+    }
+
+    /// 当前是否在脚本顶层（`this` 指向脚本自身对象）。
+    fn at_script_top(&self) -> bool {
+        matches!(
+            self.this_stack.last(),
+            Some(Value::ScriptObj(rc)) if rc.borrow().class == SCRIPT_THIS
+        )
+    }
+
+    /// 写入顶层脚本变量；变量已声明时按声明类型收口。
+    fn global_set(&mut self, name: &str, v: Value) -> Value {
+        if let Some(s) = self.scopes.first_mut() {
+            if s.assign(name, v.clone()) {
+                return s.get(name).cloned().unwrap_or(v);
+            }
+            s.insert(name.to_string(), v.clone());
+        }
+        v
     }
 
     fn exec_stmt(&mut self, env: &mut JNIEnv, stmt: &Stmt) -> Rt {
@@ -3113,9 +3156,17 @@ impl Session {
                 let stored = self.assign(env, target, new)?;
                 Ok(if *prefix { stored } else { old })
             }
-            Expr::This | Expr::Super => match self.this_stack.last() {
+            Expr::This => match self.this_stack.last() {
                 Some(v) => Ok(v.clone()),
-                None => Err("this/super 只能在实例成员中使用".to_string()),
+                None => Err("this 只能在脚本顶层或实例成员中使用".to_string()),
+            },
+            Expr::Super => match self.this_stack.last() {
+                // 顶层 `this` 是脚本对象，没有父类语义。
+                Some(Value::ScriptObj(rc)) if rc.borrow().class == SCRIPT_THIS => {
+                    Err("super 只能在实例成员中使用".to_string())
+                }
+                Some(v) => Ok(v.clone()),
+                None => Err("super 只能在实例成员中使用".to_string()),
             },
             Expr::ClassLit(name) => {
                 // `char[].class` / `String[][].class`：交给桥接层按组件类型构造数组 Class。
@@ -3297,6 +3348,13 @@ impl Session {
                     let b = rc.borrow();
                     (b.fields.get(name).cloned(), b.class.clone())
                 };
+                // 顶层 `this.x`：语义等价于直接读顶层变量 x。
+                if class == SCRIPT_THIS {
+                    if let Some(v) = self.global_get(name) {
+                        return Ok(v);
+                    }
+                    return Err(format!("脚本顶层没有变量 {name}"));
+                }
                 if let Some(v) = field {
                     return Ok(v);
                 }
@@ -3349,6 +3407,10 @@ impl Session {
             Expr::Member(obj, name) => {
                 if matches!(obj.as_ref(), Expr::Super) {
                     return self.call_super_method(env, name, args);
+                }
+                // 顶层 `this.f()` 等价于直接调用顶层函数 f()。
+                if matches!(obj.as_ref(), Expr::This) && self.at_script_top() {
+                    return self.call_by_name(env, name, args);
                 }
                 // `A.super.m()`：限定调用某个接口的默认方法。
                 if let Expr::Member(inner, seg) = obj.as_ref() {
@@ -4081,7 +4143,10 @@ impl Session {
             Expr::Member(obj, name) => {
                 if matches!(obj.as_ref(), Expr::Super) {
                     let this_rc = match self.this_stack.last() {
-                        Some(Value::ScriptObj(rc)) => Some(rc.clone()),
+                        // 顶层 `this` 是脚本对象，没有 super 语义。
+                        Some(Value::ScriptObj(rc)) if rc.borrow().class != SCRIPT_THIS => {
+                            Some(rc.clone())
+                        }
                         _ => None,
                     };
                     if let Some(rc) = this_rc {
@@ -4119,6 +4184,10 @@ impl Session {
                     Value::ScriptObj(rc) => {
                         let rc = rc.clone();
                         let cls = rc.borrow().class.clone();
+                        // 顶层 `this.x = v`：写回顶层变量。
+                        if cls == SCRIPT_THIS {
+                            return Ok(self.global_set(name, val));
+                        }
                         let v = match self.instance_field_type(&cls, name) {
                             Some(t) => coerce_decl(&t, val),
                             None => val,
