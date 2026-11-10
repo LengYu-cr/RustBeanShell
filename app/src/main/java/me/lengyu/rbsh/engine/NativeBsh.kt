@@ -53,6 +53,22 @@ internal object NativeBsh {
     fun scriptCall(handle: Long, scriptId: Long, method: String, args: Array<Any?>?): Any? =
         gate.locked { nativeScriptCall(handle, scriptId, method, args) }
 
+    /** 注入顶层变量：脚本里直接按名字读，等价于 BeanShell 的 `interpreter.set`。 */
+    fun setGlobal(handle: Long, name: String, value: Any?): Int =
+        gate.locked { nativeSetGlobal(handle, name, value) }
+
+    /** 注入顶层函数：脚本里直接按名字调，等价于 BeanShell 的 `nameSpace.setMethod`。 */
+    fun defineFunction(handle: Long, name: String, receiver: Any, method: String): Int =
+        gate.locked { nativeDefineFunction(handle, name, receiver, method) }
+
+    /** 顶层是否有同名函数（脚本函数或宿主注入的）。 */
+    fun hasFunction(handle: Long, name: String): Boolean =
+        gate.locked { nativeHasFunction(handle, name) }
+
+    /** 串行执行一次按名字的顶层函数回调。 */
+    fun callFunction(handle: Long, name: String, args: Array<Any?>?): Any? =
+        gate.locked { nativeCallFunction(handle, name, args) }
+
     /**
      * 完全让出闸门（含重入层数），返回之后恢复需要的次数。
      *
@@ -71,6 +87,23 @@ internal object NativeBsh {
     fun reacquireGate(hold: Int) {
         repeat(hold) { gate.lock() }
     }
+
+    /**
+     * 不阻塞地抢闸门：抢到返回 true，调用方用完必须 [exitGate]；抢不到返回 false。
+     *
+     * 给主线程的脚本回调（点击、`runOnUiThread` 投递的 Runnable）用：
+     * 主线程不能为了等闸门而挂起，否则脚本线程在下载图片期间整个界面都会冻住。
+     */
+    fun tryEnterGate(): Boolean = gate.tryLock()
+
+    /** 释放 [tryEnterGate] 抢到的闸门。 */
+    fun exitGate() {
+        gate.unlock()
+    }
+
+    /** 已经持有闸门时的 lambda 回调（不再重复加锁）。 */
+    fun lambdaCallEntered(handle: Long, lambdaId: Long, method: String, args: Array<Any?>?): Any? =
+        nativeLambdaCall(handle, lambdaId, method, args)
 
     private inline fun <T> ReentrantLock.locked(block: () -> T): T {
         lock()
@@ -102,6 +135,19 @@ internal object NativeBsh {
         method: String,
         args: Array<Any?>?
     ): Any?
+
+    external fun nativeSetGlobal(handle: Long, name: String, value: Any?): Int
+
+    external fun nativeDefineFunction(
+        handle: Long,
+        name: String,
+        receiver: Any,
+        method: String
+    ): Int
+
+    external fun nativeHasFunction(handle: Long, name: String): Boolean
+
+    external fun nativeCallFunction(handle: Long, name: String, args: Array<Any?>?): Any?
 }
 
 /** Rust 侧脚本 lambda 在 Java 中的标记对象。 */

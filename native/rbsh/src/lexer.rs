@@ -118,7 +118,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, String> {
                     i += 1;
                 }
                 if !closed {
-                    return Err(format!("第 {line} 行: 块注释未闭合"));
+                    return Err(format!("Parse error at line {line}: Unclosed block comment"));
                 }
                 continue;
             }
@@ -169,7 +169,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, String> {
                 i += 1;
             }
             if !closed {
-                return Err(format!("第 {start_line} 行: 文本块未闭合"));
+                return Err(format!("Parse error at line {start_line}: Unclosed text block"));
             }
             let text = strip_text_block(&raw);
             let text = unescape_text_block(&text)?;
@@ -225,7 +225,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, String> {
                                 .and_then(char::from_u32)
                             {
                                 Some(uc) => s.push(uc),
-                                None => return Err(format!("第 {line} 行: 非法 \\u 转义")),
+                                None => return Err(format!("Parse error at line {line}: Illegal unicode escape")),
                             }
                         }
                         _ => {
@@ -240,7 +240,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, String> {
                 i += 1;
             }
             if !closed {
-                return Err(format!("第 {start_line} 行: 字符串未闭合"));
+                return Err(format!("Parse error at line {start_line}: Unclosed string literal"));
             }
             out.push(Token {
                 tok: Tok::Str(s),
@@ -253,13 +253,13 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, String> {
             let start_line = line;
             i += 1;
             if i >= chars.len() {
-                return Err(format!("第 {line} 行: 字符字面量未闭合"));
+                return Err(format!("Parse error at line {line}: Unclosed character literal"));
             }
             let mut ch = chars[i];
             if ch == '\\' {
                 i += 1;
                 if i >= chars.len() {
-                    return Err(format!("第 {line} 行: 字符字面量未闭合"));
+                    return Err(format!("Parse error at line {line}: Unclosed character literal"));
                 }
                 ch = match chars[i] {
                     'n' => '\n',
@@ -281,7 +281,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, String> {
                         }
                         match u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
                             Some(uc) => uc,
-                            None => return Err(format!("第 {line} 行: 非法 \\u 转义")),
+                            None => return Err(format!("Parse error at line {line}: Illegal unicode escape")),
                         }
                     }
                     other => other,
@@ -289,7 +289,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, String> {
             }
             i += 1;
             if i >= chars.len() || chars[i] != '\'' {
-                return Err(format!("第 {line} 行: 字符字面量未闭合"));
+                return Err(format!("Parse error at line {line}: Unclosed character literal"));
             }
             i += 1;
             out.push(Token {
@@ -317,7 +317,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, String> {
                     i += 1;
                 }
                 let v = u64::from_str_radix(&text, 16)
-                    .map_err(|_| format!("第 {line} 行: 非法十六进制数字"))?;
+                    .map_err(|_| format!("Parse error at line {line}: Illegal hexadecimal number"))?;
                 let tok = if is_long {
                     Tok::Long(v as i64)
                 } else {
@@ -347,7 +347,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, String> {
                     i += 1;
                 }
                 let v = u64::from_str_radix(&text, 2)
-                    .map_err(|_| format!("第 {line} 行: 非法二进制数字"))?;
+                    .map_err(|_| format!("Parse error at line {line}: Illegal binary number"))?;
                 let tok = if is_long {
                     Tok::Long(v as i64)
                 } else {
@@ -404,13 +404,13 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, String> {
             let parse_int = |s: &str| -> Result<i64, String> {
                 if is_octal {
                     if s.chars().any(|c| !c.is_ascii_digit() || c == '8' || c == '9') {
-                        return Err(format!("第 {line} 行: 非法八进制数字 {text}"));
+                        return Err(format!("Parse error at line {line}: Illegal octal number {text}"));
                     }
                     i64::from_str_radix(s, 8)
-                        .map_err(|_| format!("第 {line} 行: 非法整数 {text}"))
+                        .map_err(|_| format!("Parse error at line {line}: Illegal integer {text}"))
                 } else {
                     s.parse::<i64>()
-                        .map_err(|_| format!("第 {line} 行: 非法整数 {text}"))
+                        .map_err(|_| format!("Parse error at line {line}: Illegal integer {text}"))
                 }
             };
             let tok = match suffix {
@@ -419,19 +419,19 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, String> {
                 Some('f') => Tok::Float32(
                     cleaned
                         .parse::<f32>()
-                        .map_err(|_| format!("第 {line} 行: 非法浮点数 {text}"))?,
+                        .map_err(|_| format!("Parse error at line {line}: Illegal floating-point number {text}"))?,
                 ),
                 Some('d') => Tok::Float(
                     cleaned
                         .parse::<f64>()
-                        .map_err(|_| format!("第 {line} 行: 非法浮点数 {text}"))?,
+                        .map_err(|_| format!("Parse error at line {line}: Illegal floating-point number {text}"))?,
                 ),
                 _ => {
                     if is_float {
                         Tok::Float(
                             cleaned
                                 .parse::<f64>()
-                                .map_err(|_| format!("第 {line} 行: 非法浮点数 {text}"))?,
+                                .map_err(|_| format!("Parse error at line {line}: Illegal floating-point number {text}"))?,
                         )
                     } else {
                         Tok::Int(parse_int(cleaned)?)
@@ -546,7 +546,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, String> {
             '?' => P::Question,
             ':' => P::Colon,
             '@' => P::At,
-            _ => return Err(format!("第 {line} 行: 无法识别的字符 '{c}'")),
+            _ => return Err(format!("Parse error at line {line}: Illegal character '{c}'")),
         };
         out.push(Token {
             tok: Tok::P(p),
@@ -678,7 +678,7 @@ fn unescape_text_block(raw: &str) -> Result<String, String> {
                     .and_then(char::from_u32)
                 {
                     Some(uc) => out.push(uc),
-                    None => return Err("文本块中存在非法 \\u 转义".to_string()),
+                    None => return Err("Illegal unicode escape in text block".to_string()),
                 }
             }
             other => {

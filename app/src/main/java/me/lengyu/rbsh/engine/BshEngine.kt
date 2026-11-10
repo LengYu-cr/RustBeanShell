@@ -17,12 +17,30 @@ class BshEngine private constructor(private var handle: Long) : Closeable {
      * 脚本递归受解释器 MAX_DEPTH 限制（500 层），每层在原生栈上占用较多空间，
      * 协程默认线程栈（约 1MB）不足以支撑，故放到独立的大栈线程执行。
      */
-    fun eval(script: String): Int {
-        var code = -1
+    fun eval(script: String): Int = onWorker(-1) { NativeBsh.eval(handle, script) }
+
+    /** 注入顶层变量：脚本里直接按名字读（对应 BeanShell 的 `interpreter.set`）。 */
+    fun setGlobal(name: String, value: Any?): Int =
+        NativeBsh.setGlobal(handle, name, value)
+
+    /** 注入顶层函数：脚本里直接按名字调（对应 BeanShell 的 `nameSpace.setMethod`）。 */
+    fun defineFunction(name: String, receiver: Any, method: String): Int =
+        NativeBsh.defineFunction(handle, name, receiver, method)
+
+    /** 顶层是否有同名函数（脚本函数或宿主注入的）。 */
+    fun hasFunction(name: String): Boolean = NativeBsh.hasFunction(handle, name)
+
+    /** 按名字调用顶层函数，返回值原样交回；脚本递归同样需要大栈线程。 */
+    fun callFunction(name: String, vararg args: Any?): Any? =
+        onWorker(null) { NativeBsh.callFunction(handle, name, arrayOf(*args)) }
+
+    /** 在 16MB 栈的独立线程执行，并把线程里的异常与返回值带回调用方。 */
+    private fun <T> onWorker(default: T, block: () -> T): T {
+        var value = default
         var failure: Throwable? = null
         val worker = Thread(null, {
             try {
-                code = NativeBsh.eval(handle, script)
+                value = block()
             } catch (t: Throwable) {
                 failure = t
             }
@@ -30,7 +48,7 @@ class BshEngine private constructor(private var handle: Long) : Closeable {
         worker.start()
         worker.join()
         failure?.let { throw it }
-        return code
+        return value
     }
 
     override fun close() {

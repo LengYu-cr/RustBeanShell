@@ -26,6 +26,9 @@ android {
         }
         release {
             isMinifyEnabled = false
+            // 复用 debug keystore（~/.android/debug.keystore），
+            // 这样 release 包能直接覆盖安装到已装 debug 包的设备上，不用先卸载。
+            signingConfig = signingConfigs.getByName("debug")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",

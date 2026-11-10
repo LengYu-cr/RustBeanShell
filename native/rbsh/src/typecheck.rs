@@ -281,13 +281,13 @@ impl<'a, 'local> Ctx<'a, 'local> {
         let mut seen = HashSet::new();
         for p in params {
             if !seen.insert(p.name.clone()) {
-                return Err(format!("类型参数 {} 重复声明", p.name));
+                return Err(format!("duplicate type parameter {}", p.name));
             }
         }
         for p in params {
             for b in &p.bounds {
                 if is_primitive(&b.raw) {
-                    return Err(format!("类型参数 {} 的上界不能是基本类型 {}", p.name, b.raw));
+                    return Err(format!("bound of type parameter {} cannot be the primitive type {}", p.name, b.raw));
                 }
                 self.check_type_ref(b)?;
             }
@@ -298,7 +298,7 @@ impl<'a, 'local> Ctx<'a, 'local> {
     fn check_type_ref(&mut self, t: &TypeRef) -> Result<(), String> {
         if self.is_type_var(&t.raw) {
             if !t.args.is_empty() {
-                return Err(format!("类型变量 {} 不能带泛型实参", t.raw));
+                return Err(format!("type variable {} cannot have type arguments", t.raw));
             }
             return Ok(());
         }
@@ -325,7 +325,7 @@ impl<'a, 'local> Ctx<'a, 'local> {
         };
         if params.len() != t.args.len() {
             return Err(format!(
-                "类型 {} 需要 {} 个泛型实参，实际给出 {}",
+                "type {} requires {} type arguments but {} were given",
                 t.raw,
                 params.len(),
                 t.args.len()
@@ -350,7 +350,7 @@ impl<'a, 'local> Ctx<'a, 'local> {
                     for b in &param.bounds {
                         if let Some(false) = self.assig(a, b) {
                             return Err(format!(
-                                "类型实参 {} 不满足 {} 的上界 {}",
+                                "type argument {} does not satisfy the bound {} of {}",
                                 a.display(),
                                 param.name,
                                 b.display()
@@ -365,7 +365,7 @@ impl<'a, 'local> Ctx<'a, 'local> {
                     for pb in &param.bounds {
                         if let Some(false) = self.assig(b, pb) {
                             return Err(format!(
-                                "通配符上界 {} 超出 {} 的上界 {}",
+                                "wildcard bound {} exceeds the bound {} of {}",
                                 b.display(),
                                 param.name,
                                 pb.display()
@@ -571,7 +571,7 @@ impl<'a, 'local> Ctx<'a, 'local> {
         // null 只能赋给引用类型（含数组）。
         if matches!(src, Ty::Null) {
             if is_primitive(&dst.raw) && dst.dims == 0 {
-                return Err(format!("{}：null 不能赋给基本类型 {}", ctx, dst.display()));
+                return Err(format!("{}: incompatible types: null cannot be converted to the primitive type {}", ctx, dst.display()));
             }
             return Ok(());
         }
@@ -588,7 +588,7 @@ impl<'a, 'local> Ctx<'a, 'local> {
         if let Some(view) = self.supertype_view(&src_ref, &dst.raw) {
             if let Some(false) = self.args_compatible(&view.args, &dst.args) {
                 return Err(format!(
-                    "{}：{} 与 {} 的泛型实参不兼容",
+                    "{}: generic type arguments of {} and {} are incompatible",
                     ctx,
                     src_ref.display(),
                     dst.display()
@@ -598,7 +598,7 @@ impl<'a, 'local> Ctx<'a, 'local> {
         }
         if let Some(false) = self.assig(&strip_args(&src_ref), &strip_args(dst)) {
             return Err(format!(
-                "{}：不能把 {} 赋给 {}",
+                "{}: incompatible types: {} cannot be converted to {}",
                 ctx,
                 src_ref.display(),
                 dst.display()
@@ -626,7 +626,7 @@ impl<'a, 'local> Ctx<'a, 'local> {
         }
         if let Some(false) = self.assig(&src_ref, dst) {
             return Err(format!(
-                "{}：{} 与 {} 不兼容",
+                "{}: incompatible types: {} and {}",
                 ctx,
                 src_ref.display(),
                 dst.display()
@@ -769,7 +769,7 @@ impl<'a, 'local> Ctx<'a, 'local> {
             self.check_type_ref(&f.ty)?;
             if let Some(init) = &f.init {
                 let t = self.infer(init)?;
-                self.check_assign(&t, &f.ty, &format!("字段 {}", f.name))?;
+                self.check_assign(&t, &f.ty, &format!("field {}", f.name))?;
             }
         }
         for t in &def.component_types {
@@ -862,22 +862,22 @@ impl<'a, 'local> Ctx<'a, 'local> {
                     if item.ty.raw == "var" {
                         // Java 10 的 var：由初始化表达式推断类型。
                         if !item.ty.args.is_empty() || item.ty.dims > 0 {
-                            return Err(format!("var 不能声明泛型参数或数组维度：{}", item.name));
+                            return Err(format!("var cannot declare type parameters or array dimensions: {}", item.name));
                         }
                         if var_count > 1 {
-                            return Err("var 不能用于多变量声明".to_string());
+                            return Err("var cannot be used in a multi-variable declaration".to_string());
                         }
                         let Some(init) = &item.init else {
-                            return Err(format!("var 变量 {} 必须带初始化表达式", item.name));
+                            return Err(format!("var {} must be initialized", item.name));
                         };
                         let t = self.infer(init)?;
                         let ty = match &t {
                             Ty::Null => {
-                                return Err(format!("var 变量 {} 不能用 null 初始化", item.name))
+                                return Err(format!("var {} cannot be initialized with null", item.name))
                             }
                             Ty::Lambda => {
                                 return Err(format!(
-                                    "无法推断 var 变量 {} 的类型（需要目标类型）",
+                                    "cannot infer the type of var {} (a target type is required)",
                                     item.name
                                 ))
                             }
@@ -890,7 +890,7 @@ impl<'a, 'local> Ctx<'a, 'local> {
                     self.check_type_ref(&item.ty)?;
                     if let Some(init) = &item.init {
                         let t = self.infer(init)?;
-                        self.check_assign(&t, &item.ty, &format!("变量 {}", item.name))?;
+                        self.check_assign(&t, &item.ty, &format!("variable {}", item.name))?;
                     }
                     self.declare_var_with(
                         &item.name,
@@ -986,7 +986,7 @@ impl<'a, 'local> Ctx<'a, 'local> {
                 let var_ty = match ty {
                     Some(t) if t.raw == "var" => {
                         if !t.args.is_empty() || t.dims > 0 {
-                            return Err(format!("var 不能声明泛型参数或数组维度：{name}"));
+                            return Err(format!("var cannot declare type parameters or array dimensions: {name}"));
                         }
                         match &elem {
                             Some(Ty::Ref(r)) => r.clone(),
@@ -997,7 +997,7 @@ impl<'a, 'local> Ctx<'a, 'local> {
                     Some(t) => {
                         self.check_type_ref(t)?;
                         if let Some(e) = &elem {
-                            self.check_assign(e, t, &format!("for-each 变量 {}", name))?;
+                            self.check_assign(e, t, &format!("for-each variable {}", name))?;
                         }
                         t.clone()
                     }
@@ -1186,7 +1186,7 @@ impl<'a, 'local> Ctx<'a, 'local> {
             Expr::Var(name) => {
                 if let Some(info) = self.lookup_var_info(name) {
                     if !info.assigned {
-                        return Err(format!("变量 {name} 可能尚未赋值"));
+                        return Err(format!("variable {name} might not have been initialized"));
                     }
                     return Ok(Ty::Ref(info.ty.clone()));
                 }
@@ -1225,7 +1225,7 @@ impl<'a, 'local> Ctx<'a, 'local> {
                     _ => self.infer(lhs)?,
                 };
                 if let Some(dst) = self.ty_ref(&lt) {
-                    self.check_assign(&rt, &dst, "赋值")?;
+                    self.check_assign(&rt, &dst, "assignment")?;
                 }
                 if let Expr::Var(name) = &**lhs {
                     self.mark_assigned(name);
@@ -1295,7 +1295,7 @@ impl<'a, 'local> Ctx<'a, 'local> {
             } => {
                 // Java 不允许创建泛型数组，`new List<?>[3]` 例外。
                 if has_bounded_arg(elem_type) {
-                    return Err(format!("不能创建泛型数组 {}[]", elem_type.display()));
+                    return Err(format!("cannot create a generic array {}[]", elem_type.display()));
                 }
                 self.check_type_ref(elem_type)?;
                 for d in dims.iter().flatten() {
@@ -1411,11 +1411,11 @@ impl<'a, 'local> Ctx<'a, 'local> {
                 if covered.iter().any(|c| c == "true") && covered.iter().any(|c| c == "false") {
                     None
                 } else {
-                    Some("switch 表达式必须覆盖 true 和 false".to_string())
+                    Some("the switch expression must cover both true and false".to_string())
                 }
             }
             // 数值、char 等基本类型必须提供 default
-            Ty::Prim(_) => Some("switch 表达式必须穷尽（缺少 default）".to_string()),
+            Ty::Prim(_) => Some("the switch expression is not exhaustive (missing default)".to_string()),
             Ty::Ref(r) => {
                 if self.is_type_var(&r.raw) {
                     return None;
@@ -1427,19 +1427,19 @@ impl<'a, 'local> Ctx<'a, 'local> {
                             .iter()
                             .any(|c| !covered.iter().any(|x| *x == c.name));
                         return if missing {
-                            Some(format!("switch 表达式必须覆盖 {} 的所有常量", def.name))
+                            Some(format!("the switch expression must cover all constants of {}", def.name))
                         } else {
                             None
                         };
                     }
-                    return Some("switch 表达式必须穷尽（缺少 default）".to_string());
+                    return Some("the switch expression is not exhaustive (missing default)".to_string());
                 }
                 // String / 包装类等已知必须提供 default；其余 Java 枚举类型无法静态确认。
                 if matches!(
                     simple_name(&r.raw),
                     "String" | "Integer" | "Character" | "Byte" | "Short" | "Boolean"
                 ) {
-                    return Some("switch 表达式必须穷尽（缺少 default）".to_string());
+                    return Some("the switch expression is not exhaustive (missing default)".to_string());
                 }
                 None
             }
@@ -1482,7 +1482,7 @@ impl<'a, 'local> Ctx<'a, 'local> {
         if same_raw(&src_ref.raw, &dst.raw) && !src_ref.args.is_empty() {
             if let Some(false) = self.args_compatible(&src_ref.args, &dst.args) {
                 return Err(format!(
-                    "无法把 {} 强制转换为 {}",
+                    "inconvertible types: cannot cast {} to {}",
                     src_ref.display(),
                     dst.display()
                 ));
@@ -1493,7 +1493,7 @@ impl<'a, 'local> Ctx<'a, 'local> {
         if let (Some(false), Some(false)) = (self.assig(&src_ref, dst), self.assig(dst, &src_ref))
         {
             return Err(format!(
-                "无法把 {} 强制转换为 {}",
+                "inconvertible types: cannot cast {} to {}",
                 src_ref.display(),
                 dst.display()
             ));
@@ -1539,7 +1539,7 @@ impl<'a, 'local> Ctx<'a, 'local> {
                     if let Some(a) = arg_tys.get(i) {
                         let pt = subst_type(&p.ty, &class_map);
                         let force = references_any(&p.ty, &class_map) || pt.is_generic();
-                        let ctx = format!("构造 {} 的第 {} 个实参", def.name, i + 1);
+                        let ctx = format!("{}: constructor argument {}", def.name, i + 1);
                         if force {
                             self.check_assign_strict(a, &pt, &ctx)?;
                         } else {
@@ -1568,7 +1568,7 @@ impl<'a, 'local> Ctx<'a, 'local> {
                     let substituted = subst_type(p, &class_map);
                     let force = references_any(p, &class_map) || substituted.is_generic();
                     let pt = subst_type(&substituted, &tmap);
-                    let ctx = format!("构造 {} 的第 {} 个实参", t.raw, i + 1);
+                    let ctx = format!("{}: constructor argument {}", t.raw, i + 1);
                     if force {
                         self.check_assign_strict(a, &pt, &ctx)?;
                     } else {
@@ -1647,7 +1647,7 @@ impl<'a, 'local> Ctx<'a, 'local> {
             Some(list) => {
                 if list.len() != tparams.len() {
                     return Err(format!(
-                        "方法 {} 需要 {} 个类型实参，实际给出 {}",
+                        "method {} requires {} type arguments but {} were given",
                         name,
                         tparams.len(),
                         list.len()
@@ -1691,14 +1691,14 @@ impl<'a, 'local> Ctx<'a, 'local> {
         };
         if upper {
             return Err(format!(
-                "{}：不能向 ? extends {} 传入非 null 实参",
+                "{}: cannot pass a non-null argument to ? extends {}",
                 ctx,
                 bound.display()
             ));
         }
         if let Some(false) = self.assig(&src_ref, bound) {
             return Err(format!(
-                "{}：{} 不能赋给 ? super {} 的下界",
+                "{}: {} cannot be converted to the lower bound of ? super {}",
                 ctx,
                 src_ref.display(),
                 bound.display()
@@ -1719,7 +1719,7 @@ impl<'a, 'local> Ctx<'a, 'local> {
             if let Some(a) = arg_tys.get(i) {
                 let pt = subst_type(p, &tmap);
                 let force = references_any(p, &tmap) || pt.is_generic();
-                let ctx = format!("调用 {} 的第 {} 个实参", f.name, i + 1);
+                let ctx = format!("{}: argument {}", f.name, i + 1);
                 if force {
                     self.check_assign_strict(a, &pt, &ctx)?;
                 } else {
@@ -1776,7 +1776,7 @@ impl<'a, 'local> Ctx<'a, 'local> {
                 let tmap = self.method_tmap(&m.type_params, &params, arg_tys, explicit, name)?;
                 for (i, p) in params.iter().enumerate() {
                     if let (Some(a), Some(orig)) = (arg_tys.get(i), m.params.get(i)) {
-                        let ctx = format!("调用 {}.{} 的第 {} 个实参", def.name, name, i + 1);
+                        let ctx = format!("{}.{}: argument {}", def.name, name, i + 1);
                         if self.check_capture_arg(&orig.ty, &class_map, a, &ctx)? {
                             continue;
                         }
@@ -1827,7 +1827,7 @@ impl<'a, 'local> Ctx<'a, 'local> {
             };
             for (i, p) in params.iter().enumerate() {
                 if let Some(a) = arg_tys.get(i) {
-                    let ctx = format!("调用 {}.{} 的第 {} 个实参", name_short(&owner), name, i + 1);
+                    let ctx = format!("{}.{}: argument {}", name_short(&owner), name, i + 1);
                     if let Some(elem) = &vararg_elem {
                         if i + 1 == params.len() {
                             let substituted = subst_type(elem, &class_map);
@@ -1835,7 +1835,7 @@ impl<'a, 'local> Ctx<'a, 'local> {
                             let pt = subst_type(&substituted, &tmap);
                             for (k, extra) in arg_tys[i..].iter().enumerate() {
                                 let ctx = format!(
-                                    "调用 {}.{} 的第 {} 个实参",
+                                    "{}.{}: argument {}",
                                     name_short(&owner),
                                     name,
                                     i + k + 1
@@ -1963,7 +1963,7 @@ impl<'a, 'local> Ctx<'a, 'local> {
                 for bound in &p.bounds {
                     if let Some(false) = self.assig(v, bound) {
                         return Err(format!(
-                            "推断出的类型 {} 不满足 {} 的上界 {}",
+                            "inferred type {} does not satisfy the bound {} of {}",
                             v.display(),
                             p.name,
                             bound.display()

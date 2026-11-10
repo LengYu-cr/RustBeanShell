@@ -275,8 +275,8 @@ print(s.toUpperCase());
 - 脚本类不区分可访问性：`Field` / `Method` / `Constructor` 的 `setAccessible`、`isAccessible`、`trySetAccessible` 恒为成功（`isAccessible` 返回 `true`），私有字段可直接 `get` / `set`，私有方法/构造器可直接 `invoke` / `newInstance`
 - `Field` 支持基础类型专用读写：`getInt` / `setInt`、`getLong` / `setLong`、`getShort` / `setShort`、`getByte` / `setByte`、`getFloat` / `setFloat`、`getDouble` / `setDouble`、`getBoolean` / `setBoolean`、`getChar` / `setChar`（脚本类与 Java 类字段都可用）
 - 枚举常量在反射里是 `public static final` 字段：`Status.class.getDeclaredField("OK")` 可拿到，`get(null)` 返回与 `Status.OK` 同一实例，`getDeclaredFields()` 也包含全部常量；脚本类上取不到字段时，`NoSuchFieldException` 的消息会带上类名与可用字段列表
-- 脚本类可以被反射查到：`Class.forName("C")`（含带 `initialize` / `ClassLoader` 的二、三参形式）、`obj.getClass()`、`C.class` 都返回脚本类，`getDeclaredField` / `getDeclaredMethod` / `getDeclaredConstructor` / `isInstance` / `cast` 均可继续链式使用；脚本类没有真实 `Class`，`Array.newInstance(脚本类, n)` 会报明确的「脚本类 X 没有真实 Class」而不是底层的「找不到类」
-- Java 类的字段被 ART 裁剪时给出可操作提示：`Integer.class.getDeclaredField("value")` 仍抛 `NoSuchFieldException`（`catch` 语义不变），但信息变成「`java.lang.Integer 的内部字段 "value" 已被 Android ART 重构、不再对外暴露，取值请用 intValue()`」；其他类（如 `Bundle.mMap`）取不到时提示先用 `getDeclaredFields()` 确认真实字段名，不再出现 `declaration of ... appears in core-oj.jar` 这类底层噪声
+- 脚本类可以被反射查到：`Class.forName("C")`（含带 `initialize` / `ClassLoader` 的二、三参形式）、`obj.getClass()`、`C.class` 都返回脚本类，`getDeclaredField` / `getDeclaredMethod` / `getDeclaredConstructor` / `isInstance` / `cast` 均可继续链式使用；脚本类没有真实 `Class`，`Array.newInstance(脚本类, n)` 会报明确的 `script class X has no real Class; cannot create an array with Array.newInstance`，而不是底层的「找不到类」
+- Java 类的字段被 ART 裁剪时给出可操作提示：`Integer.class.getDeclaredField("value")` 仍抛 `NoSuchFieldException`（`catch` 语义不变），但信息变成 `Field "value" of java.lang.Integer was refactored by Android ART and is no longer exposed; use intValue() instead`；其他类（如 `Bundle.mMap`）取不到时提示先用 `getDeclaredFields()` 确认真实字段名，不再出现 `declaration of ... appears in core-oj.jar` 这类底层噪声
 - 运行时错误会带上脚本调用栈：原始信息后面跟若干行 `    at 类.方法()`，由内向外排列（依次覆盖方法、顶层函数、构造器 `<init>`、实例初始化块、静态块 `<clinit>`）；跨 JNI 抛出的异常会转成真实的 `StackTraceElement`，Java / logcat 的栈顶是脚本函数而不是 JNI 帧
 - `int` 运算严格按 32 位补码：溢出环绕（`Integer.MAX_VALUE + 1` → `Integer.MIN_VALUE`）、移位量 mod 32（`1 << 32` → `1`）、`>>>` 只在 32 位内零扩展（`-1 >>> 28` → `15`）；`long` 仍是 64 位（移位量 mod 64）
 - 十六进制/二进制字面量无 `L` 后缀时按 32 位补码解释：`0xFFFFFFFF` 就是 `-1`，`0x80000000` 就是 `Integer.MIN_VALUE`；带 `L` 时按 64 位（`0xFFFFFFFFFFFFFFFFL` 是 `-1L`）
@@ -359,6 +359,24 @@ open module com.example.open {
 - `float` 是真正的 32 位精度，与 `double` 不通用：`0.1f == 0.1` 为 `false`；打印遵循 Java `Float.toString`（`0.1f` → `0.1`、`1.0f` → `1.0`、`1e-5f` → `1.0E-5`、`Float.MIN_VALUE` → `1.4E-45`）。
 - record 组件同样按声明类型对齐：`record R(long v)` 的 `v` 构造后一定是 `Long`，紧凑/显式构造器写入的值也会被收口；因此 `equals`/`hashCode`/`toString` 与解构模式 `instanceof R(long n)` 都基于对齐后的值。
 - 局部变量必须先初始化，`int x;` 之后直接读会被类型检查拒绝（与 Java 一致）。
+
+### 5.4 报错格式
+
+脚本错误统一用 Java / BeanShell 原版的英文文案，只有 UI 外壳（按钮、面板标题、`[错误]` / `[结束]` 标记）还是中文：
+
+| 阶段 | 形态 | 示例 |
+| --- | --- | --- |
+| 词法 / 解析 | `Parse error at line N: ...` | `Parse error at line 3: Illegal character '#'`、`Parse error at line 7: expected ';', found '}'` |
+| 类型检查 / 运行期 | `EvalError: ...` | `EvalError: Undefined variable: x`、`EvalError: No such function: foo` |
+| Java 异常 | 原样的 `Throwable.toString()` | `java.lang.NullPointerException: cannot invoke length on null`、`java.lang.ArrayStoreException: java.lang.Integer` |
+
+`eval()` 嵌套调用不会重复加 `EvalError: ` 前缀；脚本调用栈仍按行追加在原始信息之后：
+
+```
+EvalError: Undefined variable: x
+    at inner()
+    at outer()
+```
 
 ---
 
@@ -521,3 +539,40 @@ adb install -r app\build\outputs\apk\debug\app-debug.apk
 ```
 
 示例脚本在 `app/src/main/assets/samples/`，首次启动会复制到应用私有目录 `files/scripts/`。
+
+---
+
+## 11. 性能
+
+### 11.1 实测数据
+
+真机（arm64）跑 `bench.bsh`，每个场景 20 万次迭代：
+
+| 场景 | 优化前 | 优化后 |
+| --- | --- | --- |
+| 整数运算 `arith` | 384 ms | 125 ~ 230 ms |
+| 数组读写 `array` | 260 ms | 266 ~ 320 ms |
+| 脚本函数调用 `func` | 524 ms | ~390 ms |
+| 脚本对象字段 `field` | 333 ms | ~295 ms |
+| Java 方法调用 `javacall` | 4004 ms | ~1620 ms |
+| **合计** | **5532 ms** | **~2810 ms** |
+
+`perf.bsh`（`StringBuilder.append` / `Stream` 两段式处理 / `ArrayList.add`）总耗时 6890 ms → ~3200 ms。
+
+单次 Java 方法调用（含实参装箱与返回值拆箱）约 **8 µs**，优化前约 20 µs。以上数字随设备负载、温度有 ±20% 抖动，只用于看量级与相对变化。
+
+### 11.2 脚本加载
+
+21 KB 的脚本（本项目 `hello.bsh`）从解析、类型检查到执行完约 **2 ms**；两行脚本约 1 ms。也就是说**解析与加载不是瓶颈**，耗时主要来自解释执行热路径。
+
+### 11.3 已做的优化（宿主无感知）
+
+- **JNI 句柄缓存**：`JavaBridge` 的类引用、桥接方法 ID、8 种基础类型的装箱构造器与拆箱方法都只解析一次，之后直接复用；装箱用栈上 `jvalue` 缓冲，不再为每次调用开嵌套局部引用帧。
+- **方法 / 构造器解析缓存**：按「类 + 方法名 + 实参个数」缓存候选重载集，并记住上次命中的那个重载；实参类型与形参严格一致时直接复用实参数组，跳过逐项装箱映射。
+- **数组回写按需触发**：只有方法真的带数组形参时才检查并回写，普通调用没有额外开销。
+- **解释器热路径**：变量赋值原地完成，不再先查后写；脚本函数与方法解析不再重复克隆类名，枚举判断只在方法名可能属于枚举时才做。
+- **编译选项**：`.so` 以 `opt-level=3` + `lto = true` + `codegen-units = 1` 编译（`native/rbsh/Cargo.toml`）。
+
+### 11.4 还能更快吗
+
+当前最大的剩余开销是 Java 方法调用里 Kotlin 侧的反射分发（`Method.invoke`）。要再压一档需要绕开反射、由 Rust 直接持有 `jmethodID` 调用，属于较大的结构性改动，且会削弱脚本类 / 代理对象的通用性，目前没有做。

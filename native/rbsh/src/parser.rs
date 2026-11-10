@@ -51,13 +51,13 @@ fn validate_sealed(stmts: &[Stmt]) -> Result<(), String> {
 
     for d in &defs {
         if d.is_sealed && d.is_final {
-            return Err(format!("sealed 类型 {} 不能同时声明为 final", d.name));
+            return Err(format!("sealed type {} cannot be declared final", d.name));
         }
         if d.is_sealed && d.is_non_sealed {
-            return Err(format!("sealed 类型 {} 不能同时声明为 non-sealed", d.name));
+            return Err(format!("sealed type {} cannot be declared non-sealed", d.name));
         }
         if d.is_non_sealed && d.is_final {
-            return Err(format!("non-sealed 类型 {} 不能声明为 final", d.name));
+            return Err(format!("non-sealed type {} cannot be declared final", d.name));
         }
     }
 
@@ -78,13 +78,13 @@ fn validate_sealed(stmts: &[Stmt]) -> Result<(), String> {
                 let pname = simple_type_name(p);
                 let sub = find(pname).ok_or_else(|| {
                     format!(
-                        "sealed 类型 {} 的 permits 项 {} 未在本脚本中声明",
+                        "sealed type {} has a permits entry {} that is not declared in this script",
                         d.name, p
                     )
                 })?;
                 if !direct_supertypes(sub).iter().any(|t| *t == d.name) {
                     return Err(format!(
-                        "{} 不是 sealed 类型 {} 的直接子类型，不能出现在 permits 中",
+                        "{} is not a direct subtype of sealed type {} and cannot appear in permits",
                         sub.name, d.name
                     ));
                 }
@@ -95,7 +95,7 @@ fn validate_sealed(stmts: &[Stmt]) -> Result<(), String> {
                 for sub in &subs {
                     if !d.permits.iter().any(|p| simple_type_name(p) == sub.name) {
                         return Err(format!(
-                            "{} 继承/实现了 sealed 类型 {}，但未被 permits 允许",
+                            "{} extends/implements sealed type {} but is not permitted by permits",
                             sub.name, d.name
                         ));
                     }
@@ -110,7 +110,7 @@ fn validate_sealed(stmts: &[Stmt]) -> Result<(), String> {
                     || sub.kind == ClassKind::Enum)
                 {
                     return Err(format!(
-                        "{} 继承/实现了 sealed 类型 {}，必须声明为 final、sealed 或 non-sealed",
+                        "{} extends/implements sealed type {} and must be declared final, sealed or non-sealed",
                         sub.name, d.name
                     ));
                 }
@@ -123,7 +123,7 @@ fn validate_sealed(stmts: &[Stmt]) -> Result<(), String> {
                 .iter()
                 .any(|t| find(t).map(|p| p.is_sealed).unwrap_or(false));
             if !has_sealed_parent {
-                return Err(format!("non-sealed 类型 {} 没有 sealed 父类型", d.name));
+                return Err(format!("non-sealed type {} has no sealed supertype", d.name));
             }
         }
     }
@@ -217,7 +217,7 @@ impl Parser {
     }
 
     fn err(&self, msg: impl Into<String>) -> String {
-        format!("第 {} 行: {}", self.line(), msg.into())
+        format!("Parse error at line {}: {}", self.line(), msg.into())
     }
 
     fn advance(&mut self) -> Tok {
@@ -249,7 +249,7 @@ impl Parser {
         if self.eat(p) {
             Ok(())
         } else {
-            Err(self.err(format!("期望 {:?}，实际是 {:?}", p, self.peek())))
+            Err(self.err(format!("expected {:?}, found {:?}", p, self.peek())))
         }
     }
 
@@ -258,7 +258,7 @@ impl Parser {
             self.pos += 1;
             Ok(name)
         } else {
-            Err(self.err(format!("期望标识符，实际是 {:?}", self.peek())))
+            Err(self.err(format!("expected identifier, found {:?}", self.peek())))
         }
     }
 
@@ -385,7 +385,7 @@ impl Parser {
         let start = self.pos;
         let end = self
             .scan_type_from(start)
-            .ok_or_else(|| self.err("期望类型名"))?;
+            .ok_or_else(|| self.err("expected type name"))?;
         let mut name = String::new();
         for k in start..end {
             match self.tok_at(k) {
@@ -395,7 +395,7 @@ impl Parser {
             }
         }
         if name.is_empty() {
-            return Err(self.err("期望类型名"));
+            return Err(self.err("expected type name"));
         }
         self.pos = end;
         Ok(name)
@@ -463,7 +463,7 @@ impl Parser {
                     break;
                 }
                 if !self.eat_type_close() {
-                    return Err(self.err("泛型括号未闭合"));
+                    return Err(self.err("unclosed generic argument list"));
                 }
             }
         }
@@ -513,19 +513,23 @@ impl Parser {
             break;
         }
         if !self.eat_type_close() {
-            return Err(self.err("类型参数列表未闭合"));
+            return Err(self.err("unclosed type parameter list"));
         }
         Ok(out)
     }
 
-    /// 判断是否是变量声明（类型名 + 变量名），支持 `int[] a` / 泛型。
+    /// 判断是否是变量声明（类型名 + 变量名），支持 `int[] a` / 泛型 / `final int a`。
     fn is_decl_start(&self) -> bool {
         // `new Foo(...)` 会被扫描成「类型 new + 名字 Foo」，必须排除。
         if self.is_ident("new") {
             return false;
         }
-        match self.scan_type_from(self.pos) {
-            Some(k) => matches!(self.tok_at(k), Tok::Ident(_)),
+        let mut k = self.pos;
+        while matches!(self.tok_at(k), Tok::Ident(n) if MODIFIERS.contains(&n.as_str())) {
+            k += 1;
+        }
+        match self.scan_type_from(k) {
+            Some(end) => matches!(self.tok_at(end), Tok::Ident(_)),
             None => false,
         }
     }
@@ -628,7 +632,7 @@ impl Parser {
                 }
             }
             if opened && depth != 0 {
-                return Err(self.err("module-info 的花括号不匹配"));
+                return Err(self.err("unbalanced braces in module-info"));
             }
             self.eat(P::Semi);
             return Ok(Stmt::Block(Vec::new()));
@@ -686,7 +690,7 @@ impl Parser {
             self.pos += 1;
             let body = Box::new(self.parse_statement()?);
             if !self.eat_ident("while") {
-                return Err(self.err("do 语句缺少 while"));
+                return Err(self.err("missing while in do statement"));
             }
             self.expect(P::LParen)?;
             let cond = self.parse_expr()?;
@@ -767,7 +771,7 @@ impl Parser {
             if self.is_decl_start() {
                 return self.parse_decl(true, tps);
             }
-            return Err(self.err("类型参数之后缺少方法或字段声明"));
+            return Err(self.err("expected method or field declaration after type parameters"));
         }
         if self.is_decl_start() {
             return self.parse_decl(true, Vec::new());
@@ -848,7 +852,7 @@ impl Parser {
                     sections.push(SwitchSection::Default { body, arrow: false });
                 }
             } else {
-                return Err(self.err("switch 中只允许 case 或 default"));
+                return Err(self.err("only case or default allowed in switch"));
             }
         }
         self.expect(P::RBrace)?;
@@ -873,7 +877,7 @@ impl Parser {
                 && matches!(labels.last(), Some(SwitchLabel::NullDefault))
                 && matches!(labels.get(n - 2), Some(SwitchLabel::Null));
             if !ok {
-                return Err(self.err("`default` 只能作为 `case null, default` 的最后一个标签"));
+                return Err(self.err("`default` must be the last label of `case null, default`"));
             }
         }
         Ok(labels)
@@ -910,7 +914,7 @@ impl Parser {
                         components,
                     }));
                 }
-                return Err(self.err("record 模式需要以大写类型名开头"));
+                return Err(self.err("record pattern must start with a capitalized type name"));
             }
         }
         Ok(SwitchLabel::Expr(self.parse_expr()?))
@@ -950,7 +954,7 @@ impl Parser {
                 });
             }
         }
-        Err(self.err("record 模式组件需要类型与变量名，或嵌套 record 模式"))
+        Err(self.err("record pattern component requires a type and variable name, or a nested record pattern"))
     }
 
     /// 箭头段的体：块、`throw ...;` 或单个表达式语句。
@@ -1006,8 +1010,10 @@ impl Parser {
             });
         }
 
-        // 声明式：for (int i = 0; ...) / for (int i = 0, j = 2; ...) / for (int n : nums)
+        // 声明式：for (int i = 0; ...) / for (int i = 0, j = 2; ...) / for (final Map<K, V> e : map)
         if self.is_decl_start() {
+            self.skip_annotations();
+            self.skip_modifiers();
             let ty_start = self.pos;
             let mut elem_ty = self.parse_type()?;
             let name = self.expect_ident()?;
@@ -1109,6 +1115,18 @@ impl Parser {
             self.pos += 1;
             self.expect(P::LParen)?;
             self.skip_modifiers();
+            // BeanShell 允许省略异常类型：catch (e) { ... }（等价于 catch (Throwable e)）
+            if matches!(self.peek(), Tok::Ident(_)) && matches!(self.peek_at(1), Tok::P(P::RParen)) {
+                let var = self.expect_ident()?;
+                self.expect(P::RParen)?;
+                let stmts = self.parse_block_stmts()?;
+                catches.push(Catch {
+                    types: Vec::new(),
+                    var,
+                    body: stmts,
+                });
+                continue;
+            }
             let mut types = vec![self.parse_type_name()?];
             while self.eat(P::Pipe) {
                 types.push(self.parse_type_name()?);
@@ -1129,7 +1147,7 @@ impl Parser {
         };
         // Java 9 起允许纯资源 try（资源隐式关闭）。
         if catches.is_empty() && finally.is_none() && resources.is_empty() {
-            return Err(self.err("try 之后缺少 catch 或 finally"));
+            return Err(self.err("missing catch or finally after try"));
         }
         Ok(Stmt::Try {
             resources,
@@ -1140,6 +1158,9 @@ impl Parser {
     }
 
     fn parse_decl(&mut self, semi: bool, type_params: Vec<TypeParamDecl>) -> Result<Stmt, String> {
+        // 局部变量允许带修饰符：`final int a = 1;`
+        self.skip_annotations();
+        self.skip_modifiers();
         // 类型名（可能是泛型 / 数组）
         let ty = self.parse_type()?;
         let name = self.expect_ident()?;
@@ -1306,7 +1327,7 @@ impl Parser {
                 // Java 21 记录模式：`x instanceof Point(int a, int b)`
                 if self.check(P::LParen) {
                     if !looks_like_type(&type_name) {
-                        return Err(self.err("record 模式需要以大写类型名开头"));
+                        return Err(self.err("record pattern must start with a capitalized type name"));
                     }
                     let components = self.parse_record_pattern_components()?;
                     lhs = Expr::InstanceOfPattern(
@@ -1400,22 +1421,40 @@ impl Parser {
     /// 尝试把 `(Type) expr` 解析为强制转换；不满足条件时回退。
     fn try_parse_cast(&mut self) -> Result<Option<Expr>, String> {
         let save = self.pos;
-        self.pos += 1; // (
-        let ty = match self.parse_type() {
-            Ok(t) => t,
-            Err(_) => {
-                self.pos = save;
-                return Ok(None);
-            }
+        let start = save + 1; // 跳过 (
+        // 先用只读扫描确认「(类型) 表达式」的形状，再交给 parse_type 破坏性解析。
+        // parse_type 会把 `<<` / `>>` 原地改写成 `<` / `>`（见 eat_type_open），
+        // 推测解析失败回滚位置也还原不了 token，`(x << 2)` 会被误读成 `(x < 2)`。
+        let end = match self.scan_type_from(start) {
+            Some(e) => e,
+            None => return Ok(None),
         };
-        if !looks_like_type(&ty.raw) || !matches!(self.peek(), Tok::P(P::RParen)) {
-            self.pos = save;
+        let mut head = String::new();
+        let mut k = start;
+        loop {
+            match self.tok_at(k) {
+                Tok::Ident(s) => {
+                    head.push_str(s);
+                    k += 1;
+                }
+                _ => break,
+            }
+            if matches!(self.tok_at(k), Tok::P(P::Dot)) && matches!(self.tok_at(k + 1), Tok::Ident(_))
+            {
+                head.push('.');
+                k += 1;
+            } else {
+                break;
+            }
+        }
+        if !looks_like_type(&head)
+            || !matches!(self.tok_at(end), Tok::P(P::RParen))
+            || !can_start_expr(self.tok_at(end + 1))
+        {
             return Ok(None);
         }
-        if !can_start_expr(self.peek_at(1)) {
-            self.pos = save;
-            return Ok(None);
-        }
+        self.pos = start;
+        let ty = self.parse_type()?;
         self.pos += 1; // 跳过右括号
         let inner = self.parse_unary()?;
         Ok(Some(Expr::Cast(ty, Box::new(inner))))
@@ -1438,7 +1477,7 @@ impl Parser {
                             break;
                         }
                         if !self.eat_type_close() {
-                            return Err(self.err("泛型括号未闭合"));
+                            return Err(self.err("unclosed generic argument list"));
                         }
                     }
                     let name = self.expect_ident()?;
@@ -1453,7 +1492,7 @@ impl Parser {
                 }
                 if self.eat_ident("class") {
                     let name = expr_type_name(&e)
-                        .ok_or_else(|| self.err("无法解析 .class 前的类型名"))?;
+                        .ok_or_else(|| self.err("cannot resolve the type name before .class"))?;
                     e = Expr::ClassLit(name);
                 } else if self.is_ident("new") {
                     // 成员内部类实例化：`outer.new Inner(args)`
@@ -1480,7 +1519,7 @@ impl Parser {
                 // 数组类型的 Class 字面量：`char[].class`、`int[][].class`。
                 let base = match expr_type_name(&e) {
                     Some(n) if looks_like_type(&n) => n,
-                    _ => return Err(self.err("`[]` 只能跟在类型名后面（如 char[].class）")),
+                    _ => return Err(self.err("`[]` may only follow a type name (e.g. char[].class)")),
                 };
                 let mut dims = 0usize;
                 while self.check(P::LBracket) && matches!(self.peek_at(1), Tok::P(P::RBracket)) {
@@ -1488,7 +1527,7 @@ impl Parser {
                     dims += 1;
                 }
                 if !(self.eat(P::Dot) && self.eat_ident("class")) {
-                    return Err(self.err("数组类型只能用于 .class 字面量"));
+                    return Err(self.err("array types may only be used in .class literals"));
                 }
                 e = Expr::ClassLit(format!("{base}{}", "[]".repeat(dims)));
             } else if self.eat(P::LBracket) {
@@ -1648,7 +1687,7 @@ impl Parser {
                 Ok(e)
             }
             Tok::P(P::LBrace) => self.parse_array_literal(),
-            other => Err(self.err(format!("意外的 token: {:?}", other))),
+            other => Err(self.err(format!("unexpected token: {:?}", other))),
         }
     }
 
@@ -1820,7 +1859,7 @@ impl Parser {
         } else if self.check(P::LBrace) {
             (self.parse_block_stmts()?, false)
         } else {
-            return Err(self.err("方法缺少方法体"));
+            return Err(self.err("method is missing a body"));
         };
         Ok(MethodDef {
             name,
@@ -2132,7 +2171,7 @@ impl Parser {
                 continue;
             }
 
-            return Err(self.err("无法解析类成员"));
+            return Err(self.err("cannot parse class member"));
         }
         self.expect(P::RBrace)?;
         Ok(())
@@ -2141,7 +2180,7 @@ impl Parser {
     /// 解析 `record Name(T a, T b) ...`，展开为字段、全参构造器与访问器。
     fn parse_record(&mut self, mods: &[String]) -> Result<Stmt, String> {
         if mods.iter().any(|m| m == "sealed" || m == "non-sealed") {
-            return Err(self.err("record 不能声明为 sealed 或 non-sealed"));
+            return Err(self.err("record cannot be declared sealed or non-sealed"));
         }
         self.pos += 1; // record
         let name = self.expect_ident()?;

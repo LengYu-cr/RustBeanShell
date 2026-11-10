@@ -45,18 +45,13 @@ internal object JavaBridge {
 
     @JvmStatic
     fun newInstance(className: String, args: Array<Any?>): Any {
-        val cls = resolveClass(className) ?: throw IllegalArgumentException("找不到类: $className")
-        val ctor = cls.declaredConstructors
-            .filter { it.isVarArgs && args.size >= it.parameterCount - 1 || it.parameterCount == args.size }
-            .map { it to scoreArgs(it.parameterTypes, it.isVarArgs, args) }
-            .filter { it.second >= 0 }
-            .maxByOrNull { it.second }
-            ?.first
-            ?: throw IllegalArgumentException("找不到 $className/${args.size} 的构造函数")
+        val cls = resolveClass(className) ?: throw IllegalArgumentException("Class not found: $className")
+        val cand = findCtor(cls, args)
+            ?: throw IllegalArgumentException("No matching constructor for $className/${args.size}")
+        val real = if (!cand.varargs && strictArgs(cand.boxes, false, args)) args
+        else prepareArgs(cand.types, cand.varargs, args)
         try {
-            ctor.isAccessible = true
-            val real = prepareArgs(ctor.parameterTypes, ctor.isVarArgs, args)
-            return ctor.newInstance(*real)
+            return cand.ctor.newInstance(*real)
         } catch (e: InvocationTargetException) {
             throw e.targetException
         }
@@ -77,7 +72,7 @@ internal object JavaBridge {
     fun ui(action: Runnable) {
         val main = Looper.getMainLooper()
         if (Looper.myLooper() === main) {
-            action.run()
+            runInline(action)
             return
         }
         // 等待期间必须让出解释器闸门：主线程执行 action 里的脚本代码时要重新进入解释器，
@@ -88,7 +83,7 @@ internal object JavaBridge {
             var failure: Throwable? = null
             Handler(main).post {
                 try {
-                    action.run()
+                    runInline(action)
                 } catch (t: Throwable) {
                     failure = t
                 } finally {
@@ -96,11 +91,21 @@ internal object JavaBridge {
                 }
             }
             if (!latch.await(10, TimeUnit.SECONDS)) {
-                throw IllegalStateException("等待 UI 线程超时")
+                throw IllegalStateException("Timed out waiting for the UI thread")
             }
             failure?.let { throw it }
         } finally {
             NativeBsh.reacquireGate(hold)
+        }
+    }
+
+    /** 立即执行并等它跑完，不允许被 [scheduleLambda] 推迟（调用方在等结果）。 */
+    private fun runInline(action: Runnable) {
+        inlineCallback.set(true)
+        try {
+            action.run()
+        } finally {
+            inlineCallback.remove()
         }
     }
 
@@ -116,17 +121,17 @@ internal object JavaBridge {
         // ART 会裁掉 JDK / 框架类的内部字段（`Integer.value` 等），原生异常只有一句
         // 「No field value in class Ljava/lang/Integer;」，这里换成可操作的提示。
         if (target is Class<*> && (name == "getDeclaredField" || name == "getField")) {
-            val method = findMethod(Class::class.java, name, args)
-                ?: throw IllegalArgumentException("Class 没有可匹配的 $name/${args.size}")
+            val candidate = findMethod(Class::class.java, name, args)
+                ?: throw IllegalArgumentException("Class has no matching $name/${args.size}")
             try {
-                return call(target, method, args)
+                return call(target, candidate, args)
             } catch (t: NoSuchFieldException) {
                 throw fieldLookupError(target, args.firstOrNull() as? String ?: "?", t)
             }
         }
-        val method = findMethod(target.javaClass, name, args)
-            ?: throw IllegalArgumentException("${target.javaClass.name} 没有可匹配的 $name/${args.size}")
-        return call(target, method, args)
+        val candidate = findMethod(target.javaClass, name, args)
+            ?: throw IllegalArgumentException("${target.javaClass.name} has no matching $name/${args.size}")
+        return call(target, candidate, args)
     }
 
     /** ART 隐藏了内部字段的类：反射取不到时告诉脚本该用什么公开方法。 */
@@ -148,8 +153,8 @@ internal object JavaBridge {
         cause: NoSuchFieldException
     ): NoSuchFieldException {
         val hint = ART_FIELD_HINTS[cls.name]?.let {
-            "${cls.name} 的内部字段 \"$fieldName\" 已被 Android ART 重构、不再对外暴露，取值请用 $it"
-        } ?: "${cls.name} 没有可反射到的字段 \"$fieldName\"（可能被 ART 裁剪，可先用 getDeclaredFields() 确认真实字段名）"
+            "Field \"$fieldName\" of ${cls.name} was refactored by Android ART and is no longer exposed; use $it instead"
+        } ?: "${cls.name} has no reflectively accessible field \"$fieldName\" (it may have been stripped by ART; use getDeclaredFields() to inspect the actual field names)"
         return NoSuchFieldException(hint).apply { initCause(cause) }
     }
 
@@ -183,20 +188,20 @@ internal object JavaBridge {
         // 调用者帧全部来自 JDK 反射，解析出的 classloader 为 null（BootClassLoader），
         // 于是 App 自身的类会抛 ClassNotFoundException。这里直接按脚本语义查找。
         if (name == "forName" && args.size == 1 && resolveClass(className) === Class::class.java) {
-            val n = args[0] as? String ?: throw IllegalArgumentException("类名必须是字符串")
+            val n = args[0] as? String ?: throw IllegalArgumentException("Class name must be a string")
             return forName(n)
         }
-        val cls = resolveClass(className) ?: throw IllegalArgumentException("找不到类: $className")
-        val method = findMethod(cls, name, args)
-            ?: throw IllegalArgumentException("$className 没有可匹配的静态方法 $name/${args.size}")
-        return call(null, method, args)
+        val cls = resolveClass(className) ?: throw IllegalArgumentException("Class not found: $className")
+        val candidate = findMethod(cls, name, args)
+            ?: throw IllegalArgumentException("$className has no matching static method $name/${args.size}")
+        return call(null, candidate, args)
     }
 
     @JvmStatic
     fun getStaticField(className: String, name: String): Any? {
-        val cls = resolveClass(className) ?: throw IllegalArgumentException("找不到类: $className")
+        val cls = resolveClass(className) ?: throw IllegalArgumentException("Class not found: $className")
         val field = findField(cls, name)
-            ?: throw IllegalArgumentException("$className 没有字段 $name")
+            ?: throw IllegalArgumentException("$className has no field $name")
         field.isAccessible = true
         return field.get(null)
     }
@@ -204,7 +209,7 @@ internal object JavaBridge {
     @JvmStatic
     fun getField(target: Any, name: String): Any? {
         val field = findField(target.javaClass, name)
-            ?: throw IllegalArgumentException("${target.javaClass.name} 没有字段 $name")
+            ?: throw IllegalArgumentException("${target.javaClass.name} has no field $name")
         field.isAccessible = true
         return field.get(target)
     }
@@ -275,7 +280,7 @@ internal object JavaBridge {
             scriptProxies.clear()
             proxySession = session
         }
-        val type = resolveClass(className) ?: throw IllegalArgumentException("找不到类: $className")
+        val type = resolveClass(className) ?: throw IllegalArgumentException("Class not found: $className")
         val perClass = scriptProxies.getOrPut(id) { HashMap() }
         perClass[type]?.let { return it }
         val loader = type.classLoader ?: JavaBridge::class.java.classLoader
@@ -304,7 +309,7 @@ internal object JavaBridge {
     fun hasStaticMethod(className: String, name: String, args: Array<Any?>): Boolean {
         val cls = resolveClass(className) ?: return false
         val method = findMethod(cls, name, args) ?: return false
-        return java.lang.reflect.Modifier.isStatic(method.modifiers)
+        return java.lang.reflect.Modifier.isStatic(method.method.modifiers)
     }
 
     /** 某个类是否存在指定名字的方法。 */
@@ -321,7 +326,7 @@ internal object JavaBridge {
     /** 取一个类对应的 Class 对象。 */
     @JvmStatic
     fun classObject(className: String): Any =
-        resolveClass(className) ?: throw IllegalArgumentException("找不到类: $className")
+        resolveClass(className) ?: throw IllegalArgumentException("Class not found: $className")
 
     /** 类元数据：[修饰符, 父类全名(无则空串), 接口全名...]。 */
     @JvmStatic
@@ -352,7 +357,7 @@ internal object JavaBridge {
     /** 用脚本方法闭包生成某个 Java 接口的代理对象。 */
     @JvmStatic
     fun makeProxy(session: Long, id: Long, className: String): Any {
-        val type = resolveClass(className) ?: throw IllegalArgumentException("找不到类: $className")
+        val type = resolveClass(className) ?: throw IllegalArgumentException("Class not found: $className")
         return proxyLambda(LambdaHandle(session, id), type)
     }
 
@@ -364,14 +369,73 @@ internal object JavaBridge {
                 "equals" -> handle === args?.getOrNull(0)
                 "hashCode" -> handle.id.hashCode()
                 "toString" -> "lambda"
-                else -> NativeBsh.lambdaCall(
-                    handle.session,
-                    handle.id,
-                    method.name,
-                    args ?: emptyArray()
-                )
+                else -> lambdaInvoke(handle, method, args ?: emptyArray())
             }
         }
+    }
+
+    /** `ui(...)` 内部执行动作时置位，表示这次回调必须当场跑完。 */
+    private val inlineCallback = ThreadLocal<Boolean>()
+
+    /**
+     * 主线程上的脚本回调没有调用方可以接住异常，抛出去会被 Looper 当成未捕获异常直接杀进程。
+     * 这里只记录，不中断 UI 线程。
+     */
+    private fun reportCallbackError(t: Throwable) {
+        android.util.Log.e("rbsh", "script callback failed: ${t.message}", t)
+    }
+
+    /**
+     * 代理方法的具体执行。
+     *
+     * 主线程上的回调（`runOnUiThread` 投递的 Runnable、点击事件）若直接等闸门，
+     * 脚本线程下载图片期间整个界面都会被冻住（划不动、点不动）。void 方法没有返回值，
+     * 拿不到闸门时改成「排到主线程稍后重试」，本次调用立刻返回，主线程继续处理其它消息。
+     */
+    private fun lambdaInvoke(handle: LambdaHandle, method: Method, args: Array<Any?>): Any? {
+        val main = Looper.getMainLooper()
+        if (method.returnType == Void.TYPE &&
+            Looper.myLooper() === main &&
+            inlineCallback.get() != true
+        ) {
+            if (NativeBsh.tryEnterGate()) {
+                try {
+                    return NativeBsh.lambdaCallEntered(handle.session, handle.id, method.name, args)
+                } catch (t: Throwable) {
+                    reportCallbackError(t)
+                    return null
+                } finally {
+                    NativeBsh.exitGate()
+                }
+            }
+            scheduleLambda(handle, method.name, args, 0)
+            return null
+        }
+        return NativeBsh.lambdaCall(handle.session, handle.id, method.name, args)
+    }
+
+    /**
+     * 把一次被推迟的脚本回调排到主线程重试。
+     *
+     * 每次尝试都只做 `tryLock`：闸门空出来就立刻执行，否则隔几毫秒再试，
+     * 期间主线程照常处理其它消息。闸门一直不空就无限重试——主线程绝不能
+     * 同步等闸门，否则脚本线程一阻塞（网络、sleep）界面就冻死。
+     */
+    private fun scheduleLambda(handle: LambdaHandle, name: String, args: Array<Any?>, attempt: Int) {
+        val delay = if (attempt < 40) 8L else 32L
+        Handler(Looper.getMainLooper()).postDelayed({
+            if (NativeBsh.tryEnterGate()) {
+                try {
+                    NativeBsh.lambdaCallEntered(handle.session, handle.id, name, args)
+                } catch (t: Throwable) {
+                    reportCallbackError(t)
+                } finally {
+                    NativeBsh.exitGate()
+                }
+            } else {
+                scheduleLambda(handle, name, args, attempt + 1)
+            }
+        }, delay)
     }
 
     /** 把可迭代对象（数组 / Iterable / Iterator / Enumeration / Map）展开成 Object[]。 */
@@ -393,7 +457,7 @@ internal object JavaBridge {
     @JvmStatic
     fun setField(target: Any, name: String, value: Any?): Any? {
         val field = findField(target.javaClass, name)
-            ?: throw IllegalArgumentException("${target.javaClass.name} 没有字段 $name")
+            ?: throw IllegalArgumentException("${target.javaClass.name} has no field $name")
         field.isAccessible = true
         field.set(target, coerce(value, field.type))
         return value
@@ -401,8 +465,8 @@ internal object JavaBridge {
 
     @JvmStatic
     fun setStaticField(className: String, name: String, value: Any?): Any? {
-        val cls = resolveClass(className) ?: throw IllegalArgumentException("找不到类: $className")
-        val field = findField(cls, name) ?: throw IllegalArgumentException("$className 没有字段 $name")
+        val cls = resolveClass(className) ?: throw IllegalArgumentException("Class not found: $className")
+        val field = findField(cls, name) ?: throw IllegalArgumentException("$className has no field $name")
         field.isAccessible = true
         field.set(null, coerce(value, field.type))
         return value
@@ -635,19 +699,21 @@ internal object JavaBridge {
         return -40
     }
 
-    private fun call(target: Any?, method: Method, args: Array<Any?>): Any? {
-        method.isAccessible = true
-        val real = prepareArgs(method.parameterTypes, method.isVarArgs, args)
+    private fun call(target: Any?, c: Candidate, args: Array<Any?>): Any? {
+        val method = c.method
+        // 实参类型与形参严格一致时可以直接复用原数组，省掉一次拷贝与逐项 coerce。
+        val real = if (!c.varargs && strictArgs(c.boxes, false, args)) args
+        else prepareArgs(c.types, c.varargs, args)
         // 阻塞调用期间脚本线程不碰解释器状态，先让出闸门，
         // 其他线程的脚本回调（如 Handler 投递的 Runnable）才能执行。
-        val hold = if (isBlocking(method)) NativeBsh.releaseGate() else 0
+        val hold = if (c.blocking) NativeBsh.releaseGate() else 0
         try {
             return method.invoke(target, *real)
         } catch (e: InvocationTargetException) {
             throw e.targetException
         } finally {
-            NativeBsh.reacquireGate(hold)
-            syncArraysBack(method.parameterTypes, args, real)
+            if (hold != 0) NativeBsh.reacquireGate(hold)
+            if (c.hasArrayParam) syncArraysBack(c.types, args, real)
         }
     }
 
@@ -709,7 +775,15 @@ internal object JavaBridge {
         }
     }
 
-    private fun findMethod(cls: Class<*>, name: String, args: Array<Any?>): Method? {
+    private fun findMethod(cls: Class<*>, name: String, args: Array<Any?>): Candidate? {
+        // 热循环里几乎总是同一个调用点：直接比对最近一次命中，省掉 Map 查找与
+        // MethodKey 分配（两者在几十万次调用下都会产生可观开销）。
+        val hit = lastHit
+        if (hit != null && hit.cls === cls && hit.argc == args.size && hit.name == name &&
+            strictArgs(hit.candidate.boxes, hit.candidate.varargs, args)
+        ) {
+            return hit.candidate
+        }
         // 候选方法按（类, 方法名, 实参个数）缓存：`cls.methods` / `declaredMethods`
         // 每次都会重建数组，循环里调用几十万次时开销极高，是 Java 互操作的主要瓶颈。
         val cached = methodCache.getOrPut(MethodKey(cls, name, args.size)) {
@@ -732,8 +806,9 @@ internal object JavaBridge {
         // 必须要求实参类型与形参**完全**一致：像 f(int)/f(long) 这类共存重载，
         // 放宽成“可转换”会把 long 实参交给缓存的 int 版本（反之亦然）。
         cached.last?.let { c ->
-            if (strictArgs(c.types, c.varargs, args)) {
-                return c.method
+            if (strictArgs(c.boxes, c.varargs, args)) {
+                lastHit = LastHit(cls, name, args.size, c)
+                return c
             }
         }
         var best: Candidate? = null
@@ -745,19 +820,107 @@ internal object JavaBridge {
                 best = c
             }
         }
-        best?.let { cached.last = it }
-        return best?.method
+        best?.let {
+            cached.last = it
+            lastHit = LastHit(cls, name, args.size, it)
+        }
+        return best
     }
 
+    /** 最近一次命中的调用点，供热循环快速路径使用。 */
+    @Volatile
+    private var lastHit: LastHit? = null
+
+    private class LastHit(
+        val cls: Class<*>,
+        val name: String,
+        val argc: Int,
+        val candidate: Candidate
+    )
+
     /** 快速命中条件：实参的运行时装箱类型与形参一一严格对应（不做拓宽/截断）。 */
-    private fun strictArgs(types: Array<Class<*>>, varargs: Boolean, args: Array<Any?>): Boolean {
-        if (varargs || types.size != args.size) return false
-        for (i in types.indices) {
+    private fun strictArgs(boxes: Array<Class<*>>, varargs: Boolean, args: Array<Any?>): Boolean {
+        if (varargs || boxes.size != args.size) return false
+        for (i in boxes.indices) {
             val a = args[i] ?: return false
-            if (a.javaClass != box(types[i])) return false
+            if (a.javaClass != boxes[i]) return false
         }
         return true
     }
+
+    // ------------------------------------------------------------ 构造器解析
+    //
+    // 与 findMethod 同样的思路：`declaredConstructors` 每次都会重建数组并逐个打分，
+    // 循环里 `new Foo(...)` 的开销比普通方法调用还高，这里按（类, 实参个数）缓存。
+
+    private val ctorCache = ConcurrentHashMap<CtorKey, CtorList>()
+
+    @Volatile
+    private var lastCtor: CtorHit? = null
+
+    private fun findCtor(cls: Class<*>, args: Array<Any?>): CtorCand? {
+        val hit = lastCtor
+        if (hit != null && hit.cls === cls && hit.argc == args.size &&
+            strictArgs(hit.cand.boxes, hit.cand.varargs, args)
+        ) {
+            return hit.cand
+        }
+        val list = ctorCache.getOrPut(CtorKey(cls, args.size)) {
+            CtorList(
+                cls.declaredConstructors
+                    .filter {
+                        it.isVarArgs && args.size >= it.parameterCount - 1 ||
+                            it.parameterCount == args.size
+                    }
+                    .map { CtorCand(it, it.parameterTypes, it.isVarArgs) }
+            )
+        }
+        list.last?.let { c ->
+            if (strictArgs(c.boxes, c.varargs, args)) {
+                lastCtor = CtorHit(cls, args.size, c)
+                return c
+            }
+        }
+        var best: CtorCand? = null
+        var bestScore = -1
+        for (c in list.items) {
+            val s = scoreArgs(c.types, c.varargs, args)
+            if (s >= 0 && s > bestScore) {
+                bestScore = s
+                best = c
+            }
+        }
+        best?.let {
+            list.last = it
+            lastCtor = CtorHit(cls, args.size, it)
+        }
+        return best
+    }
+
+    private data class CtorKey(val owner: Class<*>, val argc: Int)
+
+    private class CtorList(val items: List<CtorCand>) {
+        @Volatile
+        var last: CtorCand? = null
+    }
+
+    private class CtorCand(
+        val ctor: Constructor<*>,
+        val types: Array<Class<*>>,
+        val varargs: Boolean
+    ) {
+        val boxes: Array<Class<*>> = Array(types.size) { box(types[it]) }
+
+        init {
+            if (!ctor.isAccessible) ctor.isAccessible = true
+        }
+    }
+
+    private class CtorHit(
+        val cls: Class<*>,
+        val argc: Int,
+        val cand: CtorCand
+    )
 
     private data class MethodKey(val owner: Class<*>, val name: String, val argc: Int)
 
@@ -771,7 +934,21 @@ internal object JavaBridge {
         val method: Method,
         val types: Array<Class<*>>,
         val varargs: Boolean
-    )
+    ) {
+        /** 是否会让调用线程挂起（需要在调用期间让出会话闸门）。 */
+        val blocking: Boolean = isBlocking(method)
+
+        /** 是否有数组形参（只有这种情况才需要把 Java 侧改动写回脚本数组）。 */
+        val hasArrayParam: Boolean = types.any { it.isArray }
+
+        /** 形参对应的装箱类型，严格匹配时逐项比对，避免每次调用重复映射。 */
+        val boxes: Array<Class<*>> = Array(types.size) { box(types[it]) }
+
+        init {
+            // 每个候选只设置一次，避免每次调用都重复赋值。
+            if (!method.isAccessible) method.isAccessible = true
+        }
+    }
 
     /** 把实参按目标形参（含可变参数）整理成可直接 invoke 的数组。 */
     private fun prepareArgs(
@@ -787,7 +964,7 @@ internal object JavaBridge {
         for (i in 0 until fixed) {
             out[i] = coerce(args.getOrNull(i), types[i])
         }
-        val comp = requireNotNull(types[fixed].componentType) { "可变参数类型不是数组" }
+        val comp = requireNotNull(types[fixed].componentType) { "Varargs parameter type is not an array" }
         if (args.size == types.size) {
             val last = args[fixed]
             if (last != null && types[fixed].isInstance(last)) {
@@ -906,8 +1083,13 @@ internal object JavaBridge {
             }
         }
         if (type.isArray) {
-            if (arg !is Array<*>) return -1
+            // 解释器的数组值可能是原生基本类型数组（byte[]/int[]/…），不满足 `arg is Array<*>`，
+            // 这里统一按数组 Class 判断，避免 read(byte[],int,int) 之类的重载被误判为不匹配。
+            if (!arg.javaClass.isArray) return -1
             val comp = type.componentType ?: return -1
+            if (arg !is Array<*> && arg.javaClass == type) return 8
+            // 只有对象数组能逐元素判断；基本类型数组（byte[]/int[]/…）给中等匹配即可。
+            if (arg !is Array<*>) return 3
             // 组件类型与元素精确对应时给更高分，否则 byte[]/int[]/Object[] 会全部并列，
             // 重载解析可能随意选中 byte[]（如 Arrays.sort(int[]) 被误选成 sort(byte[])）。
             var exact = arg.isNotEmpty()
