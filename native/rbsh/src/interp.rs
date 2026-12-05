@@ -130,6 +130,9 @@ type ScopeMap = Scope;
 /// 脚本自身对象的类名：顶层 `this` 指向它，`this.x` 直接读写顶层变量。
 const SCRIPT_THIS: &str = "<script>";
 
+/// `this.interpreter` 的轻量句柄占位符（bsh 兼容：支持 eval / set / get / source）。
+const INTERP_HANDLE: &str = "@interp";
+
 /// 脚本 lambda 在 Java 侧的标记类，相当于 bsh 的 `bsh.BshLambda`。
 /// `getClass()` 返回它，`toString()` 用 `<lambda: (p1,p2)>`。
 const LAMBDA_MARKER_CLASS: &str = "me.lengyu.rbsh.engine.LambdaHandle";
@@ -2095,6 +2098,14 @@ impl Session {
                 if matches!(simple, "Object" | "Serializable") {
                     return Some(1);
                 }
+                // 脚本层 interface：按 SAM 参数个数匹配，能在重载里优先选中。
+                if let Some(key) = self.script_class_name(&ty.raw) {
+                    if self.classes.get(&key).map(|i| i.def.kind) == Some(ClassKind::Interface) {
+                        return self
+                            .script_iface_sam(&key, Some(c.params.len()))
+                            .map(|_| 6);
+                    }
+                }
                 let full = self.resolve_class_name(env, &ty.raw);
                 if !java::is_class(env, &full) {
                     Some(2)
@@ -2106,6 +2117,11 @@ impl Session {
             Value::MethodRef(_, _) => {
                 if matches!(simple, "Object" | "Serializable") {
                     return Some(1);
+                }
+                if let Some(key) = self.script_class_name(&ty.raw) {
+                    if self.classes.get(&key).map(|i| i.def.kind) == Some(ClassKind::Interface) {
+                        return self.script_iface_sam(&key, None).map(|_| 6);
+                    }
                 }
                 let full = self.resolve_class_name(env, &ty.raw);
                 if !java::is_class(env, &full) {
@@ -3074,7 +3090,7 @@ impl Session {
         }));
         {
             let outer = match self.this_stack.last() {
-                Some(Value::ScriptObj(o)) if o.borrow().class.ends_with("$anon") => {
+                Some(Value::ScriptObj(o)) if o.borrow().class.contains("$anon") => {
                     Some(Value::ScriptObj(o.clone()))
                 }
                 _ => None,
@@ -3312,6 +3328,108 @@ impl Session {
         Ok(())
     }
 
+    /// 脚本接口（含它继承的脚本接口）里的全部抽象方法。
+    fn script_iface_sams(
+        &self,
+        iface: &str,
+        seen: &mut Vec<String>,
+        out: &mut Vec<Rc<MethodDef>>,
+    ) {
+        if seen.iter().any(|s| s == iface) {
+            return;
+        }
+        seen.push(iface.to_string());
+        let Some(info) = self.classes.get(iface) else {
+            return;
+        };
+        for m in &info.def.methods {
+            if m.is_abstract && !m.is_static {
+                out.push(m.clone());
+            }
+        }
+        for i in &info.def.interfaces {
+            self.script_iface_sams(i, seen, out);
+        }
+    }
+
+    /// 脚本接口里与 lambda 参数个数匹配的抽象方法（SAM）。
+    ///
+    /// `arity` 为 `None` 表示方法引用：没有形参表，取第一个抽象方法即可。
+    fn script_iface_sam(&self, iface: &str, arity: Option<usize>) -> Option<Rc<MethodDef>> {
+        let mut sams = Vec::new();
+        self.script_iface_sams(iface, &mut Vec::new(), &mut sams);
+        match arity {
+            Some(n) => sams
+                .iter()
+                .find(|m| m.params.len() == n || (m.varargs && n + 1 >= m.params.len()))
+                .cloned(),
+            None => sams.first().cloned(),
+        }
+    }
+
+    /// 把 lambda / 方法引用包成「实现脚本 interface 的脚本对象」。
+    ///
+    /// 脚本 interface 没有对应的 `java.lang.Class`，交给 Java 的 LambdaMetafactory
+    /// （`JavaBridge.makeProxy`）必然报「Class or variable not found」。这里复用
+    /// `new SF(){ ... }` 的运行时表示：登记一个 interfaces 指向脚本接口的合成类，
+    /// 闭包挂在实例的保留字段上，SAM 调用直接转给闭包；`instanceof` / 强转
+    /// 走普通脚本对象的 `script_is_a`。
+    fn lambda_to_script_interface(&mut self, v: &Value, iface: &str) -> Result<Value, String> {
+        let arity = match v {
+            Value::Lambda(c) => Some(c.params.len()),
+            _ => None,
+        };
+        let sam = self.script_iface_sam(iface, arity).ok_or_else(|| {
+            format!("This lambda can't be converted to {iface}")
+        })?;
+        let key = format!("{iface}$lambda");
+        if !self.classes.contains_key(&key) {
+            self.classes.insert(
+                key.clone(),
+                ClassInfo {
+                    def: ClassDef {
+                        name: key.clone(),
+                        kind: ClassKind::Class,
+                        type_params: Vec::new(),
+                        super_name: None,
+                        interfaces: vec![iface.to_string()],
+                        super_type: None,
+                        interface_types: Vec::new(),
+                        fields: Vec::new(),
+                        methods: Vec::new(),
+                        ctors: Vec::new(),
+                        enum_consts: Vec::new(),
+                        static_init: Vec::new(),
+                        instance_init: Vec::new(),
+                        is_record: false,
+                        components: Vec::new(),
+                        component_types: Vec::new(),
+                        is_sealed: false,
+                        permits: Vec::new(),
+                        is_non_sealed: false,
+                        is_final: false,
+                        is_static: false,
+                        nested: Vec::new(),
+                        annotations: Vec::new(),
+                    },
+                    statics: HashMap::new(),
+                    inited: true,
+                },
+            );
+        }
+        let rc = Rc::new(RefCell::new(ScriptInstance {
+            class: key,
+            fields: HashMap::new(),
+            java_handle: None,
+        }));
+        {
+            let mut b = rc.borrow_mut();
+            b.fields.insert("__lambda".to_string(), v.clone());
+            b.fields.insert("__lambda_sam".to_string(), Value::Str(sam.name.clone()));
+        }
+        Ok(Value::ScriptObj(rc))
+    }
+
     /// 声明 / 赋值期的类型收口：数值收窄拓宽之外，还要把脚本 lambda 变成声明类型的代理。
     ///
     /// 对标 bsh：`BshLambda` 在 cast / assignment 时调 `convertTo(target)` 得到真实实现；
@@ -3330,6 +3448,12 @@ impl Session {
         }
         if matches!(raw_simple(&ty.raw), "Object" | "var") {
             return Ok(v);
+        }
+        // 脚本层 interface：没有 Java Class，不能交给 LambdaMetafactory 生成代理。
+        if let Some(key) = self.script_class_name(&ty.raw) {
+            if self.classes.get(&key).map(|i| i.def.kind) == Some(ClassKind::Interface) {
+                return self.lambda_to_script_interface(&v, &key);
+            }
         }
         let full = self.resolve_class_name(env, &ty.raw);
         let arity = java::functional_arity(env, &full);
@@ -4569,25 +4693,51 @@ impl Session {
                         // Java 接口：用脚本方法闭包生成动态代理
                         let full = self.resolve_class_name(env, &base.raw);
                         if java::is_class(env, &full) && java::is_interface(env, &full) {
+                            // 真正要转给代理的是「实现了接口方法的那个方法」，
+                            // 不能取第一个非抽象方法：类体里可能先声明了辅助方法。
                             let m = def
                                 .methods
                                 .iter()
-                                .find(|m| !m.is_static && !m.is_abstract)
+                                .find(|m| {
+                                    !m.is_static && !m.is_abstract && java::has_method(env, &full, &m.name)
+                                })
+                                .or_else(|| {
+                                    def.methods.iter().find(|m| !m.is_static && !m.is_abstract)
+                                })
                                 .cloned()
                                 .ok_or_else(|| {
                                     format!("anonymous class {} does not implement its methods", base.raw)
                                 })?;
+                            // 类体登记成脚本类：接口方法之外，辅助方法 / 字段也要能
+                            // 通过 `helper()` 调用（原先整个类体被丢掉，只留一个闭包）。
+                            // 键带上解析器给的唯一序号，避免同一接口的多个匿名体互相覆盖。
+                            let ordinal = def.name.rsplit('$').next().unwrap_or("0");
+                            let anon_key = format!("{full}$anon{ordinal}");
+                            if !self.classes.contains_key(&anon_key) {
+                                let mut d = (**def).clone();
+                                d.name = anon_key.clone();
+                                d.super_name = None;
+                                d.interfaces = vec![full.clone()];
+                                self.classes.insert(
+                                    anon_key.clone(),
+                                    ClassInfo {
+                                        def: d,
+                                        statics: HashMap::new(),
+                                        inited: true,
+                                    },
+                                );
+                            }
                             // 匿名类字段用脚本实例承载：回调被多次调用时共享同一份字段
                             // （如播放按钮匿名类里的 `private MediaPlayer mp`）。
                             let inst = Rc::new(RefCell::new(ScriptInstance {
-                                class: format!("{full}$anon"),
+                                class: anon_key,
                                 fields: HashMap::new(),
                                 java_handle: None,
                             }));
                             {
                                 let outer = match self.this_stack.last() {
                                     Some(Value::ScriptObj(o))
-                                        if o.borrow().class.ends_with("$anon") =>
+                                        if o.borrow().class.contains("$anon") =>
                                     {
                                         Some(Value::ScriptObj(o.clone()))
                                     }
@@ -4999,6 +5149,22 @@ impl Session {
             "Object" | "Cloneable" | "Serializable" => return !matches!(v, Value::Null),
             _ => {}
         }
+        // 脚本层 interface：lambda 按 SAM 参数个数判断可赋值性，合成实例按继承链判断。
+        if let Some(key) = self.script_class_name(ty) {
+            if self.classes.get(&key).map(|i| i.def.kind) == Some(ClassKind::Interface) {
+                return match v {
+                    Value::Lambda(c) => {
+                        self.script_iface_sam(&key, Some(c.params.len())).is_some()
+                    }
+                    Value::MethodRef(_, _) => self.script_iface_sam(&key, None).is_some(),
+                    Value::ScriptObj(rc) => {
+                        let cls = rc.borrow().class.clone();
+                        self.script_is_a(&cls, &key)
+                    }
+                    _ => false,
+                };
+            }
+        }
         // 脚本 lambda / 方法引用：按函数式接口的唯一抽象方法个数判断（bsh 的
         // `BshLambda.isAssignable`）。参数一律按 Object 绑定，没有更细的签名可比。
         if matches!(v, Value::Lambda(_) | Value::MethodRef(_, _)) {
@@ -5090,6 +5256,14 @@ impl Session {
                     let b = rc.borrow();
                     (b.fields.get(name).cloned(), b.class.clone())
                 };
+                // bsh 兼容：`this.interpreter` 返回解释器句柄。
+                // 脚本自己声明了同名字段或同名全局变量时以脚本的为准。
+                if name == "interpreter" && field.is_none() {
+                    if let Some(v) = self.global_get(name) {
+                        return Ok(v);
+                    }
+                    return Ok(Value::ClassRef(INTERP_HANDLE.to_string()));
+                }
                 // 顶层 `this.x`：语义等价于直接读顶层变量 x。
                 if class == SCRIPT_THIS {
                     if let Some(v) = self.global_get(name) {
@@ -5544,6 +5718,22 @@ impl Session {
                         return r;
                     }
                 }
+                // 脚本 lambda 实现的脚本 interface：SAM 调用转给绑定的闭包 / 方法引用。
+                let bound = {
+                    let b = rc.borrow();
+                    match b.fields.get("__lambda") {
+                        Some(f) => b.fields.get("__lambda_sam").and_then(|s| match s {
+                            Value::Str(n) => Some((f.clone(), n.clone())),
+                            _ => None,
+                        }),
+                        None => None,
+                    }
+                };
+                if let Some((f, sam)) = bound {
+                    if name == sam {
+                        return self.call_value(env, &f, vals);
+                    }
+                }
                 if let Some((owner, m)) = self.find_method_owner(env, &class, name, vals) {
                     if !m.is_static {
                         let this = Value::ScriptObj(rc.clone());
@@ -5647,6 +5837,42 @@ impl Session {
             }
             Value::ClassRef(c) => {
                 let c = c.clone();
+                // bsh 兼容的 `this.interpreter` 句柄：只实现插件里常用的几个方法。
+                if c == INTERP_HANDLE {
+                    return match name {
+                        "eval" => self.eval_source(env, vals),
+                        "set" => {
+                            let var = match vals.first() {
+                                Some(Value::Str(s)) => s.clone(),
+                                _ => return Err("interpreter.set requires (name, value)".to_string()),
+                            };
+                            let v = vals.get(1).cloned().unwrap_or(Value::Null);
+                            if self.scopes.is_empty() {
+                                self.scopes.push(ScopeMap::default());
+                            }
+                            self.scopes[0].insert(var, v);
+                            Ok(Value::Null)
+                        }
+                        "get" => Ok(match vals.first() {
+                            Some(Value::Str(s)) => self.global_get(s).unwrap_or(Value::Null),
+                            _ => Value::Null,
+                        }),
+                        "source" => {
+                            let path = match vals.first() {
+                                Some(Value::Str(s)) => s.clone(),
+                                _ => return Err("interpreter.source requires a path".to_string()),
+                            };
+                            let src = std::fs::read_to_string(&path)
+                                .map_err(|e| format!("interpreter.source: {e}"))?;
+                            let p = PathBuf::from(&path);
+                            let root = p.parent().map(|d| d.to_path_buf());
+                            self.run_file(env, &src, Some(p), root)?;
+                            Ok(self.last_value.clone())
+                        }
+                        "getNameSpace" => Ok(Value::ScriptObj(self.script_this.clone())),
+                        _ => Err(format!("Interpreter has no method {name}")),
+                    };
+                }
                 // 注解实例占位符：@anno:所属类型:成员:序号
                 if let Some(rest) = c.strip_prefix("@anno:") {
                     let (tyname, elements) = self.annotation_values(env, rest)?;
@@ -6792,6 +7018,12 @@ impl Session {
             // 对标 bsh：cast 到函数式接口就是转成真实实现（`BshLambda.convertTo`）。
             // 参数个数对不上、或目标根本不是函数式接口时，按 Java 语义抛 ClassCastException。
             _ if matches!(v, Value::Lambda(_) | Value::MethodRef(_, _)) => {
+                // 脚本层 interface：按脚本对象的 SAM 绑定处理，不查 Java Class。
+                if let Some(key) = self.script_class_name(ty) {
+                    if self.classes.get(&key).map(|i| i.def.kind) == Some(ClassKind::Interface) {
+                        return self.lambda_to_script_interface(&v, &key);
+                    }
+                }
                 let full = self.resolve_class_name(env, ty);
                 let arity = java::functional_arity(env, &full);
                 let fits = match &v {

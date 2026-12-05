@@ -1767,6 +1767,32 @@ impl<'a, 'local> Ctx<'a, 'local> {
             }
             return Ok(());
         }
+        // Java 的强转规则（JLS 5.5.1）比「可赋值」宽松：接口 ↔ 类只要该类不是 final
+        // 就允许，运行时再抛 ClassCastException。按可赋值一刀切会误拒
+        // `(View) viewParent` 这类合法写法——View 本身不实现 ViewParent，
+        // 但实现它的 ViewGroup 是 View 的子类。
+        let f = self.expand_name(&src_ref.raw);
+        let t = self.expand_name(&dst.raw);
+        if self.java_class_exists(&f) && self.java_class_exists(&t) {
+            let f_iface = java::is_interface(self.env, &f);
+            let t_iface = java::is_interface(self.env, &t);
+            if f_iface || t_iface {
+                let class_side = if f_iface && !t_iface {
+                    Some(t.as_str())
+                } else if !f_iface && t_iface {
+                    Some(f.as_str())
+                } else {
+                    None
+                };
+                match class_side {
+                    // 两个接口互转总是合法。
+                    None => return Ok(()),
+                    // 接口与类互转：类不是 final 就合法。
+                    Some(c) if !java::is_final(self.env, c) => return Ok(()),
+                    _ => {}
+                }
+            }
+        }
         // 完全无关的引用类型无法互转
         if let (Some(false), Some(false)) = (self.assig(&src_ref, dst), self.assig(dst, &src_ref))
         {
