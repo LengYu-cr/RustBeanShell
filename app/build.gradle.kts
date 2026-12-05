@@ -63,4 +63,7 @@ dependencies {
     implementation(libs.androidx.lifecycle.runtime.ktx)
     implementation(libs.androidx.lifecycle.viewmodel.ktx)
     implementation(libs.androidx.lifecycle.viewmodel.compose)
+    // 运行时生成子类（P0-0 验证，方案见 RBSH_SUBCLASS_BRIDGE.md）
+    implementation(files("libs/dexmaker-2.28.5.jar"))
+    implementation(files("libs/dalvik-dx-9.0.0_r3.jar"))
 }

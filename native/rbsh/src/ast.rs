@@ -65,6 +65,15 @@ impl TypeArg {
     }
 }
 
+/// 注解使用：`@Name`、`@Name(value)` 或 `@Name(k = v, ...)`。
+#[derive(Debug, Clone)]
+pub struct Annotation {
+    /// 注解类型名，可能是限定名（`java.lang.Deprecated`）。
+    pub name: String,
+    /// 元素值；`None` 表示省略元素名（对应 `value`）。
+    pub args: Vec<(Option<String>, Expr)>,
+}
+
 /// 方法/函数/构造器的形参。
 #[derive(Debug, Clone)]
 pub struct Param {
@@ -125,7 +134,9 @@ pub enum Expr {
     /// `1.0f` 形式的 float 字面量，按 f32 精度保存。
     Float32(f32),
     Str(String),
-    Char(char),
+    /// Java 的 `char` 是 16 位无符号，可能是孤立代理项（`'\uD800'`），
+    /// 而 Rust 的 `char` 不能表示代理项，所以这里直接存 u16。
+    Char(u16),
     Bool(bool),
     Null,
     Var(String),
@@ -181,7 +192,8 @@ pub enum Expr {
     Super,
     ClassLit(String),
     Lambda {
-        params: Vec<String>,
+        /// 形参带类型：bsh 用它做签名校验和强类型绑定；`(a) -> ...` 这种无类型写法记作 Object。
+        params: Vec<Param>,
         body: LambdaBody,
     },
     MethodRef(Box<Expr>, String),
@@ -216,6 +228,8 @@ pub enum ClassKind {
     Class,
     Interface,
     Enum,
+    /// `@interface X { ... }` 注解类型声明。
+    Annotation,
 }
 
 #[derive(Debug, Clone)]
@@ -224,6 +238,7 @@ pub struct FieldDef {
     pub ty: TypeRef,
     pub is_static: bool,
     pub init: Option<Expr>,
+    pub annotations: Vec<Annotation>,
 }
 
 /// `{ ... }` 实例初始化块。`after_fields` 是它之前已声明的实例字段数，
@@ -246,6 +261,7 @@ pub struct MethodDef {
     /// 以 `;` 结尾的抽象方法（接口/抽象类）。
     pub is_abstract: bool,
     pub body: Vec<Stmt>,
+    pub annotations: Vec<Annotation>,
 }
 
 #[derive(Debug, Clone)]
@@ -288,8 +304,12 @@ pub struct ClassDef {
     pub is_non_sealed: bool,
     /// 是否显式声明 final。
     pub is_final: bool,
+    /// 是否静态嵌套类：静态嵌套类不能引用外部类的类型参数。
+    pub is_static: bool,
     /// 类体中声明的嵌套类型，运行期按 `Outer$Inner` 注册。
     pub nested: Vec<ClassDef>,
+    /// 声明上的注解。
+    pub annotations: Vec<Annotation>,
 }
 
 #[derive(Debug, Clone)]
@@ -396,9 +416,16 @@ pub enum Stmt {
         name: String,
         is_static: bool,
     },
+    /// `package a.b.c;` 声明。
+    Package(String),
     Class(ClassDef),
     Labeled {
         label: String,
+        body: Box<Stmt>,
+    },
+    /// `synchronized (lock) { ... }`：对锁对象取 JVM 监视器。
+    Synchronized {
+        lock: Expr,
         body: Box<Stmt>,
     },
 }

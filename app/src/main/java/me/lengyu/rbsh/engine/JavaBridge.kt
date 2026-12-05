@@ -3,6 +3,7 @@ package me.lengyu.rbsh.engine
 import android.app.Activity
 import android.os.Handler
 import android.os.Looper
+import java.lang.invoke.MethodHandles
 import java.lang.ref.WeakReference
 import java.lang.reflect.Constructor
 import java.lang.reflect.Field
@@ -26,7 +27,133 @@ internal object JavaBridge {
 
     private val NONE = Any()
     private val classCache = ConcurrentHashMap<String, Any>()
+
+    /**
+     * 宿主提供的 ClassLoader 链（可选）。
+     *
+     * 脚本默认只能看见引擎自身 loader 上的类（framework 类 + 模块类）。宿主类
+     * （`com.tencent.*`）、插件自己 `loadDex` 进来的类都不在这条链上，脚本里
+     * `new Xxx()`、`getInterface(Xxx.class)` 会直接报「找不到类」。
+     * 宿主在启动时调一次 [installHostClassLoader]，之后类名解析和子类生成的
+     * parent 都会先经过它。
+     */
+    @Volatile
+    private var hostLoader: ClassLoader? = null
+
+    /**
+     * 安装宿主 ClassLoader 链。传 null 表示回到「只用引擎 loader」的默认行为。
+     *
+     * 必须在 `BshEngine.create()` 之后、`eval()` 之前调用。
+     */
+    @JvmStatic
+    fun installHostClassLoader(loader: ClassLoader?) {
+        hostLoader = loader
+        // 名字→Class 的解析结果与 loader 绑定，必须重建（含「找不到」的负缓存）。
+        classCache.clear()
+        fieldTypeCache.clear()
+        // 以 Class 为键的反射表与 loader 无关：Class 是 identity 键，换了 loader 只会
+        // 多出新键，不会串类。重跑时保留它们，省掉每个宿主类重新走
+        // getMethods()/declaredMethods() 建候选表的开销；只做上限淘汰控制滞留。
+        trimReflectCaches()
+    }
+
+    /** 以 Class 为键的反射表上限；超过后淘汰约 1/4，避免跨插件/loader 无限滞留。 */
+    private const val MAX_REFLECT_ENTRIES = 4096
+
+    private fun trimReflectCaches() {
+        trim(methodCache)
+        trim(methodTableCache)
+        trim(ctorTableCache)
+        trim(ctorCache)
+        trim(blockingCache)
+    }
+
+    private fun trim(map: ConcurrentHashMap<*, *>) {
+        if (map.size <= MAX_REFLECT_ENTRIES) return
+        var n = map.size / 4
+        val it = map.keys.iterator()
+        while (n-- > 0 && it.hasNext()) {
+            it.next()
+            it.remove()
+        }
+    }
+
+    /** 供 [SubclassGen] 取宿主 loader，生成子类时拼进 parent 链。 */
+    internal fun hostClassLoader(): ClassLoader? = hostLoader
+
+    /**
+     * 清掉类名解析与方法缓存（含「找不到」的负缓存）。
+     *
+     * 宿主 `loadDex` / `loadJar` 追加了新的 ClassLoader 之后必须调一次：`resolveClass` 会把
+     * 解析失败永久记成负缓存，而脚本在 `loadDex` 之前往往已经查过一次同名类。
+     */
+    @JvmStatic
+    fun clearClassCache() {
+        classCache.clear()
+        methodCache.clear()
+        methodTableCache.clear()
+        ctorTableCache.clear()
+        fieldTypeCache.clear()
+    }
+
+    /** 已确认在全部兜底包里都不存在的简单名；跨 loader 有效，理由见 [resolveClass]。 */
+    private val fallbackMiss = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+    /**
+     * 简单类名的兜底搜索包，按顺序尝试。
+     *
+     * 依次试完这些包都找不到才报 Class not found。JDK 部分覆盖日常最常用的包；
+     * Android 部分让 `Toast`、`Handler`、`Log` 这类名字不用写全称。
+     */
+    private val fallbackPackages = arrayOf(
+        "java.lang",
+        "java.util",
+        "java.io",
+        "java.text",
+        "java.math",
+        "java.lang.reflect",
+        "java.util.regex",
+        "java.util.concurrent",
+        "java.util.concurrent.atomic",
+        "java.util.concurrent.locks",
+        "java.util.function",
+        "java.util.stream",
+        "java.time",
+        "java.time.format",
+        "java.nio",
+        "java.nio.charset",
+        "java.nio.file",
+        "java.util.zip",
+        "java.net",
+        "java.security",
+        "javax.crypto",
+        "android.os",
+        "android.util",
+        "android.content",
+        "android.text",
+        "android.view",
+        "android.widget",
+        "android.graphics",
+        "android.net",
+        "android.database",
+        "android.database.sqlite",
+    )
     private val methodCache = ConcurrentHashMap<MethodKey, CandidateList>()
+
+    /**
+     * 每个 Class 的完整方法表（本类 + 父类 + 接口的 public 方法）。
+     *
+     * 泛型签名查询和运行期按名查找都要遍历方法表。ART 上 `declaredMethods` /
+     * `methods` 反射本身很贵（大脚本一次加载要遍历上百次，实测约 5ms/次），
+     * 而类的方法集合不会变，按 Class 缓存即可。
+     */
+    private val methodTableCache = ConcurrentHashMap<Class<*>, List<Method>>()
+
+    /** 每个 Class 的构造器表，理由同 [methodTableCache]。 */
+    private val ctorTableCache = ConcurrentHashMap<Class<*>, Array<Constructor<*>>>()
+
+    /** 字段泛型签名的编码结果，键是「类名#字段名」；值为 [NONE] 表示查不到。 */
+    private val fieldTypeCache = ConcurrentHashMap<String, Any>()
 
     // typeTag 的返回值标签，必须与 Rust 侧 java.rs 的 Kind 保持一致。
     private const val TAG_NULL = 0
@@ -45,7 +172,7 @@ internal object JavaBridge {
 
     @JvmStatic
     fun newInstance(className: String, args: Array<Any?>): Any {
-        val cls = resolveClass(className) ?: throw IllegalArgumentException("Class not found: $className")
+        val cls = resolveClass(className) ?: throw IllegalArgumentException("Class or variable not found: $className")
         val cand = findCtor(cls, args)
             ?: throw IllegalArgumentException("No matching constructor for $className/${args.size}")
         val real = if (!cand.varargs && strictArgs(cand.boxes, false, args)) args
@@ -122,7 +249,7 @@ internal object JavaBridge {
         // 「No field value in class Ljava/lang/Integer;」，这里换成可操作的提示。
         if (target is Class<*> && (name == "getDeclaredField" || name == "getField")) {
             val candidate = findMethod(Class::class.java, name, args)
-                ?: throw IllegalArgumentException("Class has no matching $name/${args.size}")
+                ?: throw IllegalArgumentException(methodNotFound("java.lang.Class", name, args))
             try {
                 return call(target, candidate, args)
             } catch (t: NoSuchFieldException) {
@@ -130,7 +257,7 @@ internal object JavaBridge {
             }
         }
         val candidate = findMethod(target.javaClass, name, args)
-            ?: throw IllegalArgumentException("${target.javaClass.name} has no matching $name/${args.size}")
+            ?: throw IllegalArgumentException(methodNotFound(target.javaClass.name, name, args))
         return call(target, candidate, args)
     }
 
@@ -191,17 +318,17 @@ internal object JavaBridge {
             val n = args[0] as? String ?: throw IllegalArgumentException("Class name must be a string")
             return forName(n)
         }
-        val cls = resolveClass(className) ?: throw IllegalArgumentException("Class not found: $className")
+        val cls = resolveClass(className) ?: throw IllegalArgumentException("Class or variable not found: $className")
         val candidate = findMethod(cls, name, args)
-            ?: throw IllegalArgumentException("$className has no matching static method $name/${args.size}")
+            ?: throw IllegalArgumentException(methodNotFound(className, name, args, static = true))
         return call(null, candidate, args)
     }
 
     @JvmStatic
     fun getStaticField(className: String, name: String): Any? {
-        val cls = resolveClass(className) ?: throw IllegalArgumentException("Class not found: $className")
+        val cls = resolveClass(className) ?: throw IllegalArgumentException("Class or variable not found: $className")
         val field = findField(cls, name)
-            ?: throw IllegalArgumentException("$className has no field $name")
+            ?: throw IllegalArgumentException("No such field: $name for class: $className")
         field.isAccessible = true
         return field.get(null)
     }
@@ -209,7 +336,7 @@ internal object JavaBridge {
     @JvmStatic
     fun getField(target: Any, name: String): Any? {
         val field = findField(target.javaClass, name)
-            ?: throw IllegalArgumentException("${target.javaClass.name} has no field $name")
+            ?: throw IllegalArgumentException("No such field: $name for class: ${target.javaClass.name}")
         field.isAccessible = true
         return field.get(target)
     }
@@ -272,30 +399,93 @@ internal object JavaBridge {
     private val scriptProxies = HashMap<Long, HashMap<Class<*>, Any>>()
     private var proxySession = 0L
 
+    /**
+     * 每次脚本执行前清空代理缓存。
+     *
+     * id 取自脚本实例指针低 48 位，跨 eval 会被复用（见 [scriptProxy] 的注释），
+     * 只在会话切换时清空会让同一会话内每轮 eval 产生的代理永久累积。
+     */
+    @JvmStatic
+    fun clearScriptProxies() {
+        scriptProxies.clear()
+        proxySession = 0L
+    }
+
+    /**
+     * bsh 的文案：`Method name(t1, t2) not found in class'X'`（`StringUtil.methodString`）。
+     *
+     * 参数类型取运行期实参的类名，与 bsh 的 `Types.getTypes(args)` 同一来源。
+     */
+    private fun methodNotFound(
+        owner: String,
+        name: String,
+        args: Array<Any?>,
+        static: Boolean = false,
+    ): String {
+        val types = args.joinToString(", ") { it?.javaClass?.name ?: "null" }
+        return (if (static) "Static method " else "Method ") +
+            "$name($types) not found in class'$owner'"
+    }
+
     /** 把脚本对象包装成指定 Java 接口的代理。 */
     @JvmStatic
     fun scriptProxy(session: Long, id: Long, className: String): Any {
+        val type = resolveClass(className) ?: throw IllegalArgumentException("Class or variable not found: $className")
+        return scriptProxyOf(session, id, type)
+    }
+
+    /**
+     * 用真实 `Class` 建代理：类名解析会把 Class 降级成字符串，丢掉它自己的
+     * ClassLoader；插件 dex / DexClassLoader 里的接口随后按名字再解析必然失败。
+     */
+    @JvmStatic
+    fun scriptProxyForClass(session: Long, id: Long, type: Class<*>): Any =
+        scriptProxyOf(session, id, type)
+
+    private fun scriptProxyOf(session: Long, id: Long, type: Class<*>): Any {
         // 会话切换后旧 id 可能被复用，缓存必须整体失效。
         if (session != proxySession) {
             scriptProxies.clear()
             proxySession = session
         }
-        val type = resolveClass(className) ?: throw IllegalArgumentException("Class not found: $className")
         val perClass = scriptProxies.getOrPut(id) { HashMap() }
         perClass[type]?.let { return it }
         val loader = type.classLoader ?: JavaBridge::class.java.classLoader
         val proxy = java.lang.reflect.Proxy.newProxyInstance(loader, arrayOf(type)) { p, method, args ->
-            when (method.name) {
-                "equals" -> when (val o = args?.getOrNull(0)) {
-                    null -> false
-                    p -> true
-                    is ScriptHandle -> o.id == id
-                    else -> NativeBsh.scriptCall(
-                        session, id, "equals", arrayOf(o)
-                    ) as? Boolean ?: false
+            val real = args ?: emptyArray()
+            when {
+                // Object 方法不能落到脚本里查：脚本对象通常没有定义 hashCode，
+                // 查不到会抛异常 / 返回 null，调用方（HashMap/HashSet）直接 NPE。
+                method.name == "equals" && real.size == 1 -> {
+                    val o = real[0]
+                    when {
+                        // 必须用引用比较：Kotlin 的 `==` 会调 o.equals(p)，代理自比较时
+                        // 又绕回本 handler，直接栈溢出。
+                        o === p -> true
+                        o == null -> false
+                        // id 只在单个会话内唯一，跨会话可能重复，必须连会话一起比。
+                        o is ScriptHandle -> o.session == session && o.id == id
+                        // 脚本没定义 equals 时按引用比较，不能把异常抛给 HashMap/List。
+                        else -> try {
+                            NativeBsh.scriptCall(session, id, "equals", real) as? Boolean ?: false
+                        } catch (t: Throwable) {
+                            false
+                        }
+                    }
+                }
+                method.name == "hashCode" && real.isEmpty() -> proxyHash(session, id)
+                method.name == "toString" && real.isEmpty() -> try {
+                    (NativeBsh.scriptCall(session, id, "toString", real) as? String) ?: "ScriptObj"
+                } catch (t: Throwable) {
+                    "ScriptObj"
+                }
+                // 接口 default 方法（Predicate.and、Iterator.forEachRemaining）：
+                // 脚本里没有对应实现，必须回落接口自己的默认实现。
+                isDefaultMethod(method) -> defaultOrScript(p, method, real) {
+                    coerce(NativeBsh.scriptCall(session, id, method.name, real), method.returnType)
                 }
                 else -> coerce(
-                    NativeBsh.scriptCall(session, id, method.name, args ?: emptyArray()),
+                    NativeBsh.scriptCall(session, id, method.name, real),
                     method.returnType
                 )
             }
@@ -323,10 +513,38 @@ internal object JavaBridge {
     @JvmStatic
     fun isInterface(className: String): Boolean = resolveClass(className)?.isInterface == true
 
+    /**
+     * 函数式接口唯一抽象方法的形参个数；不是函数式接口返回 -1。
+     *
+     * 脚本 lambda 的参数没有真实签名，`cast` / `instanceof` 只能按 arity 判断兼容性
+     * （对应 bsh 的 `BshLambda.isAssignable`）。Object 的三个方法不计入。
+     */
+    @JvmStatic
+    fun functionalArity(className: String): Int {
+        val cls = resolveClass(className) ?: return -1
+        if (!cls.isInterface) return -1
+        val sigs = HashMap<String, Int>()
+        for (m in cls.methods) {
+            if (!java.lang.reflect.Modifier.isAbstract(m.modifiers)) continue
+            if (m.isBridge || m.isSynthetic) continue
+            when (m.name) {
+                "equals", "hashCode", "toString" -> continue
+            }
+            sigs[m.name] = m.parameterTypes.size
+        }
+        if (sigs.size != 1) return -1
+        return sigs.values.first()
+    }
+
+    /** 类是否是 final（final 类不能作为匿名类的父类）。 */
+    @JvmStatic
+    fun isFinalClass(className: String): Boolean =
+        resolveClass(className)?.let { java.lang.reflect.Modifier.isFinal(it.modifiers) } == true
+
     /** 取一个类对应的 Class 对象。 */
     @JvmStatic
     fun classObject(className: String): Any =
-        resolveClass(className) ?: throw IllegalArgumentException("Class not found: $className")
+        resolveClass(className) ?: throw IllegalArgumentException("Class or variable not found: $className")
 
     /** 类元数据：[修饰符, 父类全名(无则空串), 接口全名...]。 */
     @JvmStatic
@@ -357,25 +575,207 @@ internal object JavaBridge {
     /** 用脚本方法闭包生成某个 Java 接口的代理对象。 */
     @JvmStatic
     fun makeProxy(session: Long, id: Long, className: String): Any {
-        val type = resolveClass(className) ?: throw IllegalArgumentException("Class not found: $className")
+        val type = resolveClass(className) ?: throw IllegalArgumentException("Class or variable not found: $className")
         return proxyLambda(LambdaHandle(session, id), type)
     }
 
     /** 把脚本 lambda 包装成 Java 函数式接口代理。 */
     private fun proxyLambda(handle: LambdaHandle, type: Class<*>): Any {
         val loader = type.classLoader ?: JavaBridge::class.java.classLoader
-        return java.lang.reflect.Proxy.newProxyInstance(loader, arrayOf(type)) { _, method, args ->
-            when (method.name) {
-                "equals" -> handle === args?.getOrNull(0)
-                "hashCode" -> handle.id.hashCode()
-                "toString" -> "lambda"
-                else -> lambdaInvoke(handle, method, args ?: emptyArray())
+        return java.lang.reflect.Proxy.newProxyInstance(loader, arrayOf(type)) { p, method, args ->
+            val real = args ?: emptyArray()
+            when {
+                method.name == "equals" && real.size == 1 -> handle === real[0]
+                method.name == "hashCode" && real.isEmpty() -> handle.id.hashCode()
+                method.name == "toString" && real.isEmpty() -> "lambda"
+                // 函数式接口的 default 方法（Predicate.and 等）同样要回落默认实现，
+                // 否则会被当成脚本 lambda 的方法名去查，报「方法不存在」。
+                isDefaultMethod(method) -> defaultOrScript(p, method, real) {
+                    lambdaInvoke(handle, method, real)
+                }
+                else -> lambdaInvoke(handle, method, real)
             }
+        }
+    }
+
+    /**
+     * 代理对象 hashCode 的稳定实现（会话 + 脚本对象 id）。
+     *
+     * 不能交给脚本：脚本对象一般没定义 hashCode，查不到会抛异常，
+     * 放进 HashMap/HashSet 直接 NPE。
+     */
+    private fun proxyHash(session: Long, id: Long): Int = (session * 31 + id).toInt()
+
+    /**
+     * 是否为接口的 default 方法。
+     *
+     * 不直接用 [Method.isDefault]：部分 ART 版本对 Proxy 收到的接口方法返回 false，
+     * 导致 default 方法被当成脚本方法名去查。按「接口 + 非抽象 + 非静态」判断更稳。
+     */
+    private fun isDefaultMethod(method: Method): Boolean =
+        method.declaringClass.isInterface &&
+            !java.lang.reflect.Modifier.isAbstract(method.modifiers) &&
+            !java.lang.reflect.Modifier.isStatic(method.modifiers)
+
+    /**
+     * 以 `target` 为 lookup class 取一个带 private 访问的 [MethodHandles.Lookup]。
+     *
+     * ART 上 `Lookup.in()` 把访问级别降成 public、`privateLookupIn` 拒绝非模块 lookup、
+     * `IMPL_LOOKUP` 字段被裁掉（真机证据见 RBSH_ENGINE_FIXLIST.md C-3），
+     * 三条常规路径都过不了 `unreflectSpecial` 的 private 检查。
+     * 唯一可行的是反射构造 `Lookup(Class, int)` 并传 `allowedModes = -1`（TRUSTED）。
+     */
+    private fun trustedLookup(target: Class<*>): MethodHandles.Lookup {
+        val ctor = MethodHandles.Lookup::class.java
+            .getDeclaredConstructor(Class::class.java, java.lang.Integer.TYPE)
+        ctor.isAccessible = true
+        return ctor.newInstance(target, -1) as MethodHandles.Lookup
+    }
+
+    /**
+     * 接口 default 方法：用 MethodHandle 调接口自己的默认实现。
+     *
+     * `Method.invoke` 调不到默认实现（会再回到代理 handler 形成递归），必须走
+     * `unreflectSpecial`。参数要先按形参类型收口，否则脚本 lambda 实参以
+     * `LambdaHandle` 原样传入，调用默认实现时 ClassCastException。
+     * 取不到 trusted lookup 时退回脚本方法查找。
+     */
+    private inline fun defaultOrScript(
+        proxy: Any,
+        method: Method,
+        args: Array<Any?>,
+        fallback: () -> Any?,
+    ): Any? {
+        try {
+            val params = method.parameterTypes
+            val real = if (params.size == args.size) {
+                Array(args.size) { coerce(args[it], params[it]) }
+            } else {
+                args
+            }
+            val handle = trustedLookup(method.declaringClass)
+                .unreflectSpecial(method, method.declaringClass)
+                .bindTo(proxy)
+            return handle.invokeWithArguments(*real)
+        } catch (t: Throwable) {
+            android.util.Log.w(
+                "rbsh",
+                "default method ${method.declaringClass.name}.${method.name} failed: ${t.message}"
+            )
+            return fallback()
         }
     }
 
     /** `ui(...)` 内部执行动作时置位，表示这次回调必须当场跑完。 */
     private val inlineCallback = ThreadLocal<Boolean>()
+
+    /**
+     * 生成（或复用）Java 类的真实子类并实例化。
+     *
+     * `methods` 是交给脚本闭包接管的方法名；`superSlots` 属 P2，目前必须是空数组。
+     * 生成类为父类每个可见构造器发了同签名转发，这里按 `ctorDesc`（非空时）或
+     * 实参类型挑一个。
+     */
+    @JvmStatic
+    fun makeSubclass(
+        session: Long,
+        parent: String,
+        ctorDesc: String,
+        methods: Array<String>,
+        superSlots: Array<String>,
+        token: Long,
+        args: Array<Any?>,
+    ): Any {
+        if (superSlots.isNotEmpty()) {
+            throw UnsupportedOperationException("super slots are not supported yet (P2)")
+        }
+        val cls = SubclassGen.resolve(parent, methods.toList())
+        val ctor = if (ctorDesc.isNotEmpty()) {
+            cls.declaredConstructors.firstOrNull { descriptorOf(it) == ctorDesc }
+                ?: throw IllegalArgumentException("$parent has no constructor $ctorDesc")
+        } else {
+            findCtor(cls, args)?.ctor
+                ?: throw IllegalArgumentException("No matching constructor for $parent/${args.size}")
+        }
+        ctor.isAccessible = true
+        val inst = try {
+            ctor.newInstance(*prepareArgs(ctor.parameterTypes, ctor.isVarArgs, args))
+        } catch (e: InvocationTargetException) {
+            throw e.targetException
+        }
+        cls.getField("__rbshToken").setLong(inst, token)
+        cls.getField("__rbshSession").setLong(inst, session)
+        return inst
+    }
+
+    /** 构造器的 JNI 描述符，供 Rust 侧显式指定重载（如 `(I)V`）。 */
+    private fun descriptorOf(ctor: Constructor<*>): String =
+        ctor.parameterTypes.joinToString("", prefix = "(", postfix = ")V") { descriptorOf(it) }
+
+    private fun descriptorOf(type: Class<*>): String = when (type) {
+        java.lang.Boolean.TYPE -> "Z"
+        java.lang.Byte.TYPE -> "B"
+        java.lang.Character.TYPE -> "C"
+        java.lang.Short.TYPE -> "S"
+        java.lang.Integer.TYPE -> "I"
+        java.lang.Long.TYPE -> "J"
+        java.lang.Float.TYPE -> "F"
+        java.lang.Double.TYPE -> "D"
+        java.lang.Void.TYPE -> "V"
+        else -> if (type.isArray) "[" + descriptorOf(type.componentType!!)
+        else "L" + type.name.replace('.', '/') + ";"
+    }
+
+    /**
+     * 生成类的方法体统一转到这里，按 token 找回脚本闭包。
+     *
+     * 与 [lambdaInvoke] 同样的闸门规则：主线程上拿不到闸门就推迟重试，
+     * 绝不阻塞 UI 线程。
+     */
+    @JvmStatic
+    fun subclassInvoke(token: Long, session: Long, name: String, self: Any?, args: Array<Any?>?): Any? {
+        val real = args ?: emptyArray()
+        val main = Looper.getMainLooper()
+        if (Looper.myLooper() === main && inlineCallback.get() != true) {
+            if (NativeBsh.tryEnterGate()) {
+                try {
+                    return NativeBsh.subclassCallEntered(session, token, name, self, real)
+                } catch (t: Throwable) {
+                    reportCallbackError(t)
+                    return null
+                } finally {
+                    NativeBsh.exitGate()
+                }
+            }
+            scheduleSubclass(session, token, name, self, real, 0)
+            return null
+        }
+        return NativeBsh.subclassCall(session, token, name, self, real)
+    }
+
+    private fun scheduleSubclass(
+        session: Long,
+        token: Long,
+        name: String,
+        self: Any?,
+        args: Array<Any?>,
+        attempt: Int,
+    ) {
+        val delay = if (attempt < 40) 8L else 32L
+        Handler(Looper.getMainLooper()).postDelayed({
+            if (NativeBsh.tryEnterGate()) {
+                try {
+                    NativeBsh.subclassCallEntered(session, token, name, self, args)
+                } catch (t: Throwable) {
+                    reportCallbackError(t)
+                } finally {
+                    NativeBsh.exitGate()
+                }
+            } else {
+                scheduleSubclass(session, token, name, self, args, attempt + 1)
+            }
+        }, delay)
+    }
 
     /**
      * 主线程上的脚本回调没有调用方可以接住异常，抛出去会被 Looper 当成未捕获异常直接杀进程。
@@ -391,27 +791,49 @@ internal object JavaBridge {
      * 主线程上的回调（`runOnUiThread` 投递的 Runnable、点击事件）若直接等闸门，
      * 脚本线程下载图片期间整个界面都会被冻住（划不动、点不动）。void 方法没有返回值，
      * 拿不到闸门时改成「排到主线程稍后重试」，本次调用立刻返回，主线程继续处理其它消息。
+     *
+     * 非 void 方法（`Comparator.compare`、`Supplier.get`）的调用方在同步等结果，不能推迟；
+     * 同样只等一小会儿，拿不到就返回该返回类型的默认值（并记日志），避免主线程
+     * 无限等闸门导致 ANR。
      */
     private fun lambdaInvoke(handle: LambdaHandle, method: Method, args: Array<Any?>): Any? {
         val main = Looper.getMainLooper()
-        if (method.returnType == Void.TYPE &&
-            Looper.myLooper() === main &&
-            inlineCallback.get() != true
-        ) {
-            if (NativeBsh.tryEnterGate()) {
+        if (Looper.myLooper() === main && inlineCallback.get() != true) {
+            val isVoid = method.returnType == Void.TYPE
+            if (NativeBsh.tryEnterGate(MAIN_CALLBACK_WAIT_MS)) {
                 try {
                     return NativeBsh.lambdaCallEntered(handle.session, handle.id, method.name, args)
                 } catch (t: Throwable) {
                     reportCallbackError(t)
-                    return null
+                    return if (isVoid) null else defaultValue(method.returnType)
                 } finally {
                     NativeBsh.exitGate()
                 }
             }
-            scheduleLambda(handle, method.name, args, 0)
-            return null
+            if (isVoid) {
+                scheduleLambda(handle, method.name, args, 0)
+                return null
+            }
+            RbshPerf.log("callback-timeout", "${method.declaringClass.name}.${method.name}")
+            return defaultValue(method.returnType)
         }
         return NativeBsh.lambdaCall(handle.session, handle.id, method.name, args)
+    }
+
+    /** 主线程等脚本回调的闸门预算（毫秒）：超时即返回默认值，不拖住 UI。 */
+    private const val MAIN_CALLBACK_WAIT_MS = 200L
+
+    /** 基本类型返回值的默认值；引用类型返回 null。 */
+    private fun defaultValue(type: Class<*>): Any? = when (type) {
+        java.lang.Boolean.TYPE -> false
+        java.lang.Byte.TYPE -> 0.toByte()
+        java.lang.Character.TYPE -> '\u0000'
+        java.lang.Short.TYPE -> 0.toShort()
+        java.lang.Integer.TYPE -> 0
+        java.lang.Long.TYPE -> 0L
+        java.lang.Float.TYPE -> 0f
+        java.lang.Double.TYPE -> 0.0
+        else -> null
     }
 
     /**
@@ -457,7 +879,7 @@ internal object JavaBridge {
     @JvmStatic
     fun setField(target: Any, name: String, value: Any?): Any? {
         val field = findField(target.javaClass, name)
-            ?: throw IllegalArgumentException("${target.javaClass.name} has no field $name")
+            ?: throw IllegalArgumentException("No such field: $name for class: ${target.javaClass.name}")
         field.isAccessible = true
         field.set(target, coerce(value, field.type))
         return value
@@ -465,8 +887,8 @@ internal object JavaBridge {
 
     @JvmStatic
     fun setStaticField(className: String, name: String, value: Any?): Any? {
-        val cls = resolveClass(className) ?: throw IllegalArgumentException("Class not found: $className")
-        val field = findField(cls, name) ?: throw IllegalArgumentException("$className has no field $name")
+        val cls = resolveClass(className) ?: throw IllegalArgumentException("Class or variable not found: $className")
+        val field = findField(cls, name) ?: throw IllegalArgumentException("No such field: $name for class: $className")
         field.isAccessible = true
         field.set(null, coerce(value, field.type))
         return value
@@ -502,7 +924,8 @@ internal object JavaBridge {
     @JvmStatic
     fun genericConstructor(className: String, argTypes: Array<String>): Array<String> {
         val cls = resolveType(className) ?: return emptyArray()
-        val ctors = cls.declaredConstructors
+        val ctors = ctorTableCache[cls]
+            ?: cls.declaredConstructors.also { ctorTableCache[cls] = it }
         val best = ctors
             .map { it to scoreParams(it.parameterTypes, it.isVarArgs, argTypes) }
             .filter { it.second != Int.MIN_VALUE }
@@ -518,20 +941,30 @@ internal object JavaBridge {
     /** 字段的泛型类型。 */
     @JvmStatic
     fun genericField(className: String, fieldName: String): String? {
-        val cls = resolveType(className) ?: return null
+        val key = "$className#$fieldName"
+        fieldTypeCache[key]?.let { return if (it === NONE) null else it as String }
+        val cls = resolveType(className)
+        if (cls == null) {
+            fieldTypeCache[key] = NONE
+            return null
+        }
         var c: Class<*>? = cls
         while (c != null) {
             try {
-                return encodeType(c.getDeclaredField(fieldName).genericType)
+                val enc = encodeType(c.getDeclaredField(fieldName).genericType)
+                fieldTypeCache[key] = enc
+                return enc
             } catch (_: NoSuchFieldException) {
                 c = c.superclass
             }
         }
-        return try {
+        val enc = try {
             encodeType(cls.getField(fieldName).genericType)
         } catch (_: Throwable) {
             null
         }
+        fieldTypeCache[key] = enc ?: NONE
+        return enc
     }
 
     /** `to.isAssignableFrom(from)`，按擦除类型判断。 */
@@ -645,6 +1078,7 @@ internal object JavaBridge {
     }
 
     private fun collectMethods(cls: Class<*>): List<Method> {
+        methodTableCache[cls]?.let { return it }
         val out = LinkedHashMap<String, Method>()
         var c: Class<*>? = cls
         while (c != null) {
@@ -652,7 +1086,9 @@ internal object JavaBridge {
             c = c.superclass
         }
         for (m in cls.methods) out.putIfAbsent(methodKey(m), m)
-        return out.values.toList()
+        val list = out.values.toList()
+        methodTableCache[cls] = list
+        return list
     }
 
     private fun methodKey(m: Method): String =
@@ -1112,28 +1548,21 @@ internal object JavaBridge {
         if (type.isPrimitive) {
             // 基本类型形参按 Java 重载三阶段打分：精确类型 > 数值拓宽 > 不可用。
             if (boxed == arg.javaClass) return 8
-            if (arg is Number) {
-                return when (boxed) {
-                    Long::class.javaObjectType,
-                    Double::class.javaObjectType,
-                    Float::class.javaObjectType,
-                    Int::class.javaObjectType,
-                    Short::class.javaObjectType,
-                    Byte::class.javaObjectType,
-                    Character::class.javaObjectType -> 3
-                    else -> -1
-                }
+            val from = when (arg) {
+                is Char -> Character::class.javaObjectType
+                is Number -> arg.javaClass
+                else -> null
             }
-            // char 实参可以拓宽成 int / long / float / double 形参（JLS 5.1.2）。
-            if (arg is Char) {
-                return when (boxed) {
-                    Long::class.javaObjectType,
-                    Double::class.javaObjectType,
-                    Float::class.javaObjectType,
-                    Int::class.javaObjectType -> 3
-                    else -> -1
-                }
+            val widening = from?.let { numericWidening[it] }
+            if (widening != null) {
+                // 只允许 JLS 5.1.2 的拓宽：double 实参不能进 int/long 形参。
+                // 距离越近分越高（int→long 高于 int→double），同分时不会随反射顺序漂移。
+                val d = widening.indexOf(boxed)
+                return if (d >= 0) 5 - d else -1
             }
+            // BigDecimal/BigInteger/AtomicInteger 等 Number 子类不在基本类型拓宽表里，
+            // 保持旧的宽松匹配，交给 coerce 做数值转换。
+            if (arg is Number) return 3
             return -1
         }
         // Object 形参需要装箱，优先级最低，避免抢走 long/int 等精确匹配。
@@ -1143,6 +1572,45 @@ internal object JavaBridge {
         if (arg is Char && type == String::class.java) return 3
         return -1
     }
+
+    /**
+     * JLS 5.1.2 数值拓宽表：源装箱类型 → 可接受的目标装箱类型（按距离由近到远）。
+     *
+     * 不在此表里的转换（收窄）一律拒绝，避免 `f(double)` 静默截断成 `f(int)`。
+     */
+    private val numericWidening: Map<Class<*>, List<Class<*>>> = mapOf(
+        Byte::class.javaObjectType to listOf(
+            Short::class.javaObjectType,
+            Int::class.javaObjectType,
+            Long::class.javaObjectType,
+            Float::class.javaObjectType,
+            Double::class.javaObjectType,
+        ),
+        Short::class.javaObjectType to listOf(
+            Int::class.javaObjectType,
+            Long::class.javaObjectType,
+            Float::class.javaObjectType,
+            Double::class.javaObjectType,
+        ),
+        Character::class.javaObjectType to listOf(
+            Int::class.javaObjectType,
+            Long::class.javaObjectType,
+            Float::class.javaObjectType,
+            Double::class.javaObjectType,
+        ),
+        Int::class.javaObjectType to listOf(
+            Long::class.javaObjectType,
+            Float::class.javaObjectType,
+            Double::class.javaObjectType,
+        ),
+        Long::class.javaObjectType to listOf(
+            Float::class.javaObjectType,
+            Double::class.javaObjectType,
+        ),
+        Float::class.javaObjectType to listOf(Double::class.javaObjectType),
+        // double 不能拓宽成任何基本类型（收窄一律拒绝，见 scoreOne）。
+        Double::class.javaObjectType to emptyList(),
+    )
 
     private fun box(type: Class<*>): Class<*> = when (type) {
         Int::class.javaPrimitiveType -> Int::class.javaObjectType
@@ -1191,7 +1659,9 @@ internal object JavaBridge {
         // 脚本对象 → 接口代理
         if (value is ScriptHandle) {
             return if (type.isInterface && !type.isInstance(value)) {
-                scriptProxy(value.session, value.id, type.name)
+                // 传 Class 本体而不是类名：接口可能在插件 dex 的 loader 里，
+                // 按名字再解析会丢 ClassLoader（scriptProxy 的老毛病）。
+                scriptProxyForClass(value.session, value.id, type)
             } else {
                 value
             }
@@ -1234,14 +1704,30 @@ internal object JavaBridge {
         return value
     }
 
-    private fun forName(name: String): Class<*> {
+    /**
+     * 先引擎 loader、再宿主 loader 尝试加载，两边都没有返回 null。
+     *
+     * 顺序不能反：引擎自身的类只在引擎 loader 上；宿主类（`com.tencent.*`）和插件
+     * `loadDex` 进来的类只在宿主链上。宿主 loader 未安装时行为与原先一致。
+     */
+    private fun loadClassOrNull(name: String): Class<*>? {
         try {
             return Class.forName(name, true, JavaBridge::class.java.classLoader)
         } catch (_: Throwable) {
         }
-        // 兜底：嵌套类 / 基本类型 / 常见包前缀。
-        return resolveClass(name) ?: throw ClassNotFoundException(name)
+        val host = hostLoader ?: return null
+        return try {
+            Class.forName(name, true, host)
+        } catch (_: Throwable) {
+            null
+        }
     }
+
+    private fun forName(name: String): Class<*> =
+        loadClassOrNull(name)
+            // 兜底：嵌套类 / 基本类型 / 常见包前缀。
+            ?: resolveClass(name)
+            ?: throw ClassNotFoundException(name)
 
     private fun resolveClass(name: String): Class<*>? {
         val cached = classCache[name]
@@ -1273,29 +1759,64 @@ internal object JavaBridge {
             "void" -> Void.TYPE
             else -> null
         }
-        val found = primitive
-            ?: forNameOrNull(name)
-            ?: forNameOrNull("java.lang.$name")
-            ?: forNameOrNull("java.util.$name")
-            ?: forNameOrNull("java.io.$name")
+        val found = primitive ?: if (name.indexOf('.') < 0) {
+            // 简单名：先按原样找，再试常见包前缀（`List` → `java.util.List`）。
+            // 局部变量/包名（小写开头）不可能命中这些包，跳过整轮扫描。
+            forNameOrNull(name) ?: if (
+                name.isEmpty() || name[0].isLowerCase() || fallbackMiss.contains(name)
+            ) {
+                null
+            } else {
+                run {
+                    for (pkg in fallbackPackages) {
+                        forNameOrNull("$pkg.$name")?.let { return@run it }
+                    }
+                    null
+                }.also {
+                    // 兜底包是 JDK / Android framework 的固定包，与插件 loader 无关：
+                    // 整轮扫完都不存在，换 loader 也不会凭空出现在这些包里。记住后
+                    // 重跑只需再验一次裸名，省掉 60 多次 Class.forName（每个约 50ms）。
+                    if (it == null) {
+                        if (fallbackMiss.size > MAX_REFLECT_ENTRIES) fallbackMiss.clear()
+                        fallbackMiss.add(name)
+                    }
+                }
+            }
+        } else {
+            // 点分名：整体（含嵌套类 `$` 转换）找不到时，按「外层类 + 嵌套类」解析。
+            // 不做逐包前缀重试：`com.tencent.*`、`qedge.bridge.System` 这类全限定名
+            // 加任何前缀都必然落空，却要空跑几十次 Class.forName（实测单名 130ms）。
+            forNameOrNull(name) ?: splitNested(name)
+        }
         classCache[name] = found ?: NONE
         return found
     }
 
-    private fun forNameOrNull(name: String): Class<*>? {
-        try {
-            return Class.forName(name)
+    /** `Map.Entry` → 外层 `Map` 解析成功后取它的嵌套类 `Entry`。 */
+    private fun splitNested(name: String): Class<*>? {
+        val dot = name.lastIndexOf('.')
+        if (dot <= 0 || dot == name.length - 1) return null
+        val outer = resolveClass(name.substring(0, dot)) ?: return null
+        val simple = name.substring(dot + 1)
+        return try {
+            Class.forName("${outer.name}\$$simple", false, outer.classLoader)
         } catch (_: Throwable) {
+            try {
+                outer.declaredClasses.firstOrNull { it.simpleName == simple }
+            } catch (_: Throwable) {
+                null
+            }
         }
+    }
+
+    private fun forNameOrNull(name: String): Class<*>? {
+        loadClassOrNull(name)?.let { return it }
         // 嵌套类：java.util.Map.Entry -> java.util.Map$Entry
         val sb = StringBuilder(name)
         var idx = name.lastIndexOf('.')
         while (idx > 0) {
             sb.setCharAt(idx, '$')
-            try {
-                return Class.forName(sb.toString())
-            } catch (_: Throwable) {
-            }
+            loadClassOrNull(sb.toString())?.let { return it }
             idx = name.lastIndexOf('.', idx - 1)
         }
         return null

@@ -35,15 +35,26 @@ fn direct_supertypes(def: &ClassDef) -> Vec<&str> {
     out
 }
 
+/// 递归收集声明中的所有类型，嵌套类型（`Outer.Inner`）同样受 sealed 规则约束。
+fn collect_types<'a>(def: &'a ClassDef, out: &mut Vec<&'a ClassDef>) {
+    // 枚举常量匿名类体（`RED { ... }`）在 AST 里是数字命名的嵌套类，
+    // 它是编译器合成的隐式 final 类型，不算脚本里显式声明的子类型。
+    if !def.name.is_empty() && !def.name.bytes().all(|b| b.is_ascii_digit()) {
+        out.push(def);
+    }
+    for n in &def.nested {
+        collect_types(n, out);
+    }
+}
+
 /// 校验 sealed / permits / non-sealed 的合法性。
 fn validate_sealed(stmts: &[Stmt]) -> Result<(), String> {
-    let defs: Vec<&ClassDef> = stmts
-        .iter()
-        .filter_map(|s| match s {
-            Stmt::Class(d) => Some(d),
-            _ => None,
-        })
-        .collect();
+    let mut defs: Vec<&ClassDef> = Vec::new();
+    for s in stmts {
+        if let Stmt::Class(d) = s {
+            collect_types(d, &mut defs);
+        }
+    }
     if defs.is_empty() {
         return Ok(());
     }
@@ -323,6 +334,45 @@ impl Parser {
         }
     }
 
+    /// 解析并保留 `@Annotation(...)` 列表。
+    fn parse_annotations(&mut self) -> Result<Vec<Annotation>, String> {
+        let mut out = Vec::new();
+        while self.check(P::At) {
+            self.pos += 1;
+            let mut name = self.expect_ident()?;
+            while self.check(P::Dot) && matches!(self.peek_at(1), Tok::Ident(_)) {
+                self.pos += 1;
+                name.push('.');
+                name.push_str(&self.expect_ident()?);
+            }
+            let mut args = Vec::new();
+            if self.eat(P::LParen) {
+                if !self.check(P::RParen) {
+                    loop {
+                        // 元素名可以省略：`@A(1)` 等价于 `@A(value = 1)`。
+                        let key = if matches!(self.peek(), Tok::Ident(_))
+                            && matches!(self.peek_at(1), Tok::P(P::Assign))
+                        {
+                            let k = self.expect_ident()?;
+                            self.pos += 1; // =
+                            Some(k)
+                        } else {
+                            None
+                        };
+                        let v = self.parse_assignment()?;
+                        args.push((key, v));
+                        if !self.eat(P::Comma) {
+                            break;
+                        }
+                    }
+                }
+                self.expect(P::RParen)?;
+            }
+            out.push(Annotation { name, args });
+        }
+        Ok(out)
+    }
+
     /// 从绝对下标处扫描一个类型，返回类型结束后的绝对下标。
     fn scan_type_from(&self, mut k: usize) -> Option<usize> {
         if !matches!(self.tok_at(k), Tok::Ident(_)) {
@@ -380,18 +430,30 @@ impl Parser {
         count
     }
 
-    /// 解析类型名（去掉泛型参数与数组后缀）。
+    /// 解析类型名（去掉泛型参数，保留数组维度）。
     fn parse_type_name(&mut self) -> Result<String, String> {
         let start = self.pos;
         let end = self
             .scan_type_from(start)
             .ok_or_else(|| self.err("expected type name"))?;
         let mut name = String::new();
-        for k in start..end {
+        let mut k = start;
+        while k < end {
             match self.tok_at(k) {
-                Tok::Ident(s) => name.push_str(s),
-                Tok::P(P::Dot) => name.push('.'),
-                _ => {}
+                Tok::Ident(s) => {
+                    name.push_str(s);
+                    k += 1;
+                }
+                Tok::P(P::Dot) => {
+                    name.push('.');
+                    k += 1;
+                }
+                // 数组维度必须保留：`instanceof int[][]` 靠它区分 `int[]` 与 `int[][]`。
+                Tok::P(P::LBracket) => {
+                    name.push_str("[]");
+                    k += 2;
+                }
+                _ => k += 1,
             }
         }
         if name.is_empty() {
@@ -588,11 +650,14 @@ impl Parser {
             return Ok(Stmt::Import { name, is_static });
         }
         if self.is_ident("package") {
-            while !self.check(P::Semi) && !self.at_end() {
-                self.pos += 1;
+            self.pos += 1;
+            let mut name = self.expect_ident()?;
+            while self.eat(P::Dot) {
+                name.push('.');
+                name.push_str(&self.expect_ident()?);
             }
             self.expect(P::Semi)?;
-            return Ok(Stmt::Block(Vec::new()));
+            return Ok(Stmt::Package(name));
         }
         // module-info：解析后忽略（Android 上没有模块语义）
         let module_kw = if self.is_ident("open")
@@ -637,13 +702,14 @@ impl Parser {
             self.eat(P::Semi);
             return Ok(Stmt::Block(Vec::new()));
         }
-        // synchronized (expr) { ... } —— 直接执行代码块
+        // synchronized (expr) { ... } —— 对锁对象取 JVM 监视器
         if self.is_ident("synchronized") && matches!(self.peek_at(1), Tok::P(P::LParen)) {
             self.pos += 1;
             self.expect(P::LParen)?;
-            let _ = self.parse_expr()?;
+            let lock = self.parse_expr()?;
             self.expect(P::RParen)?;
-            return self.parse_statement();
+            let body = Box::new(self.parse_statement()?);
+            return Ok(Stmt::Synchronized { lock, body });
         }
         // 标签语句：label: stmt
         if let Tok::Ident(name) = self.peek().clone() {
@@ -659,20 +725,27 @@ impl Parser {
             }
         }
 
-        self.skip_annotations();
+        // 注解类型声明：`@interface X { ... }`
+        if self.check(P::At) && matches!(self.peek_at(1), Tok::Ident(n) if n == "interface") {
+            self.pos += 1; // `@`，`parse_class` 再吃掉 `interface`
+            let mods = self.parse_modifiers();
+            return self.parse_class(ClassKind::Annotation, &mods, Vec::new());
+        }
+        let mut annots = self.parse_annotations()?;
         let mods = self.parse_modifiers();
+        annots.extend(self.parse_annotations()?);
 
         if self.is_ident("record") && matches!(self.peek_at(1), Tok::Ident(_)) {
-            return self.parse_record(&mods);
+            return self.parse_record(&mods, annots);
         }
         if self.is_ident("class") {
-            return self.parse_class(ClassKind::Class, &mods);
+            return self.parse_class(ClassKind::Class, &mods, annots);
         }
         if self.is_ident("interface") {
-            return self.parse_class(ClassKind::Interface, &mods);
+            return self.parse_class(ClassKind::Interface, &mods, annots);
         }
         if self.is_ident("enum") {
-            return self.parse_class(ClassKind::Enum, &mods);
+            return self.parse_class(ClassKind::Enum, &mods, annots);
         }
 
         if self.is_ident("if") {
@@ -1054,7 +1127,24 @@ impl Parser {
             });
         }
 
+        // 无类型 for-each：`for (x : xs)`——bsh 允许省略元素类型声明。
         let init_expr = self.parse_expr()?;
+        if self.check(P::Colon) {
+            let name = match &init_expr {
+                Expr::Var(n) => n.clone(),
+                _ => return Err(self.err("for-each needs a simple variable name")),
+            };
+            self.expect(P::Colon)?;
+            let iter = self.parse_expr()?;
+            self.expect(P::RParen)?;
+            let body = Box::new(self.parse_statement()?);
+            return Ok(Stmt::ForEach {
+                ty: None,
+                name,
+                iter,
+                body,
+            });
+        }
         self.expect(P::Semi)?;
         let cond = if self.check(P::Semi) {
             None
@@ -1393,6 +1483,14 @@ impl Parser {
         if self.eat(P::Tilde) {
             return Ok(Expr::Unary(UnOp::BitNot, Box::new(self.parse_unary()?)));
         }
+        // `-2147483648`：Java 允许 int 最小值这样写（字面量本身超出上限，
+        // 但作为一元负号的直接操作数合法），不能按超范围字面量报错。
+        if self.check(P::Minus)
+            && matches!(self.peek_at(1), Tok::Int(v) if *v == i32::MAX as i64 + 1)
+        {
+            self.pos += 2;
+            return Ok(Expr::Int(i32::MIN as i64));
+        }
         if self.eat(P::Minus) {
             return Ok(Expr::Unary(UnOp::Neg, Box::new(self.parse_unary()?)));
         }
@@ -1585,6 +1683,10 @@ impl Parser {
     fn parse_primary(&mut self) -> Result<Expr, String> {
         match self.peek().clone() {
             Tok::Int(v) => {
+                // 只有 `-2147483648` 这个特例可以带 2147483648，其余超上限都按 Java 报错。
+                if v > i32::MAX as i64 {
+                    return Err(self.err("integer number too large"));
+                }
                 self.pos += 1;
                 Ok(Expr::Int(v))
             }
@@ -1622,7 +1724,10 @@ impl Parser {
                     self.pos += 2;
                     let body = self.parse_lambda_body()?;
                     return Ok(Expr::Lambda {
-                        params: vec![name],
+                        params: vec![Param {
+                            name,
+                            ty: TypeRef::new("Object"),
+                        }],
                         body,
                     });
                 }
@@ -1657,11 +1762,10 @@ impl Parser {
                                 init,
                             })
                         } else {
-                            let args = if self.eat(P::LParen) {
-                                self.parse_args()?
-                            } else {
-                                Vec::new()
-                            };
+                            // Java 的类实例创建语法必须带参数列表：`new Foo` 是编译错误，
+                            // 只有 `new Foo()`（可带匿名类体）或数组创建才是合法写法。
+                            self.expect(P::LParen)?;
+                            let args = self.parse_args()?;
                             // 匿名内部类：new Foo() { ... }
                             if self.check(P::LBrace) {
                                 let def = self.parse_anon_class(&base)?;
@@ -1734,14 +1838,21 @@ impl Parser {
             loop {
                 self.skip_annotations();
                 self.skip_modifiers();
+                // 声明了类型就保留下来（bsh 用形参类型做签名校验和强类型绑定）。
+                let mut ty = TypeRef::new("Object");
                 if let Some(t) = self.scan_type_from(self.pos) {
                     if matches!(self.tok_at(t), Tok::Ident(_)) {
-                        self.pos = t;
+                        ty = self.parse_type_without_dims()?;
                     }
                 }
                 let n = self.expect_ident()?;
-                self.pos += self.skip_brackets();
-                params.push(n);
+                // C 风格数组：`int a[]`
+                let brackets = self.skip_brackets();
+                self.pos += brackets;
+                if brackets > 0 {
+                    ty.dims += brackets / 2;
+                }
+                params.push(Param { name: n, ty });
                 if !self.eat(P::Comma) {
                     break;
                 }
@@ -1756,7 +1867,11 @@ impl Parser {
     /// 解析匿名内部类的类体，父类型由运行期按 `base` 判定并补上。
     fn parse_anon_class(&mut self, base: &TypeRef) -> Result<ClassDef, String> {
         let simple = simple_type_name(&base.raw);
-        let ordinal = ANON_COUNTER.fetch_add(1, Ordering::Relaxed);
+        // 用 checked_add 而不是 fetch_add：序号溢出后回绕会重新产出 `Simple$0`，
+        // 覆盖会话里已有的同名类，旧实例会解析到错误的方法。
+        let ordinal = ANON_COUNTER
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .map_err(|_| self.err("anonymous class counter overflowed"))?;
         let name = format!("{simple}${ordinal}");
         let mut def = ClassDef {
             name: name.clone(),
@@ -1779,7 +1894,9 @@ impl Parser {
             permits: Vec::new(),
             is_non_sealed: false,
             is_final: false,
+            is_static: false,
             nested: Vec::new(),
+            annotations: Vec::new(),
         };
         self.expect(P::LBrace)?;
         self.parse_class_body(&mut def, &name, ClassKind::Class)?;
@@ -1870,6 +1987,7 @@ impl Parser {
             is_static: false,
             is_abstract,
             body,
+            annotations: Vec::new(),
         })
     }
 
@@ -1877,6 +1995,7 @@ impl Parser {
         &mut self,
         kind: ClassKind,
         mods: &[String],
+        annotations: Vec<Annotation>,
     ) -> Result<Stmt, String> {
         self.pos += 1; // class / interface / enum
         let name = self.expect_ident()?;
@@ -1942,7 +2061,10 @@ impl Parser {
             permits,
             is_non_sealed: mods.iter().any(|m| m == "non-sealed"),
             is_final: mods.iter().any(|m| m == "final"),
+            // 接口/枚举本身隐式 static；只有 class 才可能是非静态内部类。
+            is_static: mods.iter().any(|m| m == "static") || kind != ClassKind::Class,
             nested: Vec::new(),
+            annotations,
         };
         self.parse_class_body(&mut def, &name, kind)?;
         Ok(Stmt::Class(def))
@@ -1998,7 +2120,9 @@ impl Parser {
                         permits: Vec::new(),
                         is_non_sealed: false,
                         is_final: false,
+                        is_static: false,
                         nested: Vec::new(),
+                        annotations: Vec::new(),
                     };
                     self.parse_class_body(&mut anon, "", ClassKind::Class)?;
                     def.nested.push(anon);
@@ -2020,11 +2144,30 @@ impl Parser {
             if self.eat(P::Semi) {
                 continue;
             }
-            self.skip_annotations();
+            let annots = self.parse_annotations()?;
             let mods = self.parse_modifiers();
+            let annots = {
+                let mut a = annots;
+                a.extend(self.parse_annotations()?);
+                a
+            };
             // 接口成员默认 static 只适用于字段；接口方法是实例方法（Java 语义）。
+            // 注解类型的元素方法同样是实例方法。
             let explicit_static = mods.iter().any(|m| m == "static");
             let is_static = explicit_static || kind == ClassKind::Interface;
+
+            // 接口与注解类型不允许初始化块（JLS 9.3），`static { }` 与裸 `{ }` 都非法。
+            // 若不先拦截，接口里的 `{ }` 会因为「接口成员默认 static」被当成 static 初始化块吸收。
+            if self.check(P::LBrace)
+                && matches!(kind, ClassKind::Interface | ClassKind::Annotation)
+            {
+                let what = if kind == ClassKind::Interface {
+                    "interface"
+                } else {
+                    "annotation type"
+                };
+                return Err(self.err(format!("initializer block not allowed in {what}")));
+            }
 
             // static { ... }
             if is_static && self.check(P::LBrace) {
@@ -2058,9 +2201,9 @@ impl Parser {
                     ClassKind::Class
                 };
                 let stmt = if self.is_ident("record") {
-                    self.parse_record(&mods)?
+                    self.parse_record(&mods, annots)?
                 } else {
-                    self.parse_class(inner, &mods)?
+                    self.parse_class(inner, &mods, annots)?
                 };
                 if let Stmt::Class(inner_def) = stmt {
                     def.nested.push(inner_def);
@@ -2100,6 +2243,7 @@ impl Parser {
                     is_static: false,
                     is_abstract: false,
                     body,
+                    annotations: Vec::new(),
                 }));
                 continue;
             }
@@ -2109,6 +2253,7 @@ impl Parser {
                 self.pos += 1;
                 let mut m = self.parse_method_rest(name.to_string(), Vec::new(), None)?;
                 m.is_static = false;
+                m.annotations = annots;
                 def.ctors.push(Rc::new(m));
                 continue;
             }
@@ -2131,6 +2276,7 @@ impl Parser {
                             Some(ty),
                         )?;
                         m.is_static = explicit_static;
+                        m.annotations = annots.clone();
                         def.methods.push(Rc::new(m));
                         continue;
                     }
@@ -2149,6 +2295,7 @@ impl Parser {
                             ty: fty,
                             is_static,
                             init,
+                            annotations: annots.clone(),
                         });
                         if !self.eat(P::Comma) {
                             break;
@@ -2167,6 +2314,7 @@ impl Parser {
                 let mname = self.expect_ident()?;
                 let mut m = self.parse_method_rest(mname, type_params, None)?;
                 m.is_static = explicit_static;
+                m.annotations = annots.clone();
                 def.methods.push(Rc::new(m));
                 continue;
             }
@@ -2178,7 +2326,7 @@ impl Parser {
     }
 
     /// 解析 `record Name(T a, T b) ...`，展开为字段、全参构造器与访问器。
-    fn parse_record(&mut self, mods: &[String]) -> Result<Stmt, String> {
+    fn parse_record(&mut self, mods: &[String], annotations: Vec<Annotation>) -> Result<Stmt, String> {
         if mods.iter().any(|m| m == "sealed" || m == "non-sealed") {
             return Err(self.err("record cannot be declared sealed or non-sealed"));
         }
@@ -2239,6 +2387,7 @@ impl Parser {
                     ty: t.clone(),
                     is_static: false,
                     init: None,
+                    annotations: Vec::new(),
                 })
                 .collect(),
             methods: Vec::new(),
@@ -2254,7 +2403,10 @@ impl Parser {
             is_non_sealed: false,
             // record 隐式 final
             is_final: true,
+            // 嵌套 record 隐式 static，拿不到外部类的类型参数
+            is_static: true,
             nested: Vec::new(),
+            annotations,
         };
 
         if self.check(P::LBrace) {
@@ -2278,6 +2430,7 @@ impl Parser {
                     is_static: false,
                     is_abstract: false,
                     body: vec![Stmt::Return(Some(Expr::Var(p.clone())))],
+                    annotations: Vec::new(),
                 }));
             }
         }
@@ -2314,8 +2467,99 @@ impl Parser {
                 is_static: false,
                 is_abstract: false,
                 body: ctor_body,
+                annotations: Vec::new(),
             }));
         }
         Ok(Stmt::Class(def))
+    }
+}
+
+#[cfg(test)]
+mod annotation_tests {
+    use super::parse;
+    use crate::ast::{ClassKind, Stmt};
+
+    fn class<'a>(stmts: &'a [Stmt], i: usize) -> &'a crate::ast::ClassDef {
+        match &stmts[i] {
+            Stmt::Class(d) => d,
+            other => panic!("expected class, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_annotation_declaration_and_usages() {
+        let src = "@interface test { String value(); }\n\
+                   class A { @test(\"xxx\") public static void m() {} }";
+        let stmts = parse(src).expect("annotation syntax should parse");
+
+        let ann = class(&stmts, 0);
+        assert_eq!(ann.kind, ClassKind::Annotation);
+        assert_eq!(ann.name, "test");
+        assert_eq!(ann.methods.len(), 1);
+
+        let a = class(&stmts, 1);
+        assert_eq!(a.methods[0].annotations.len(), 1);
+        assert_eq!(a.methods[0].annotations[0].name, "test");
+        assert_eq!(a.methods[0].annotations[0].args.len(), 1);
+        assert!(a.methods[0].annotations[0].args[0].0.is_none());
+    }
+
+    #[test]
+    fn keeps_named_annotation_arguments() {
+        let src = "@interface M { int a(); String b(); }\n\
+                   @M(a = 1, b = \"x\") class A {}";
+        let stmts = parse(src).expect("named arguments should parse");
+        let a = class(&stmts, 1);
+        assert_eq!(a.annotations.len(), 1);
+        let args = &a.annotations[0].args;
+        assert_eq!(args.len(), 2);
+        assert_eq!(args[0].0.as_deref(), Some("a"));
+        assert_eq!(args[1].0.as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn rejects_initializer_blocks_in_interface() {
+        // 裸 `{ }` 不能被当成接口成员的 static 初始化块吸收。
+        let err = parse("interface I { { int x = 1; } }").unwrap_err();
+        assert!(
+            err.contains("initializer block not allowed in interface"),
+            "{err}"
+        );
+        // `static { }` 在接口里同样非法。
+        let err = parse("interface I { static { } }").unwrap_err();
+        assert!(
+            err.contains("initializer block not allowed in interface"),
+            "{err}"
+        );
+        // 注解类型同样不允许初始化块。
+        let err = parse("@interface A { { } }").unwrap_err();
+        assert!(
+            err.contains("initializer block not allowed in annotation type"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn validates_sealed_types_nested_in_classes() {
+        // 嵌套 sealed 的直接子类型必须 final / sealed / non-sealed。
+        let err = parse(
+            "class Outer { sealed interface Shape permits Circle {} \
+             static class Circle implements Shape {} }",
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("must be declared final, sealed or non-sealed"),
+            "{err}"
+        );
+        // 嵌套 non-sealed 必须存在 sealed 父类型。
+        let err = parse("class Outer { non-sealed class Foo {} }").unwrap_err();
+        assert!(err.contains("has no sealed supertype"), "{err}");
+
+        // 合法的嵌套 sealed 声明继续通过。
+        assert!(parse(
+            "class Outer { sealed interface Shape permits Circle {} \
+             static final class Circle implements Shape {} }",
+        )
+        .is_ok());
     }
 }

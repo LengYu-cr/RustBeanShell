@@ -44,12 +44,13 @@ class ShellViewModel(application: Application) : AndroidViewModel(application) {
     private var engine: BshEngine? = null
 
     init {
+        store.migrateLegacy()
         store.installSamples()
         val current = store.list().firstOrNull() ?: store.create("script-1")
         val available = BshEngine.isAvailable()
         _state.value = ShellUiState(
             scripts = scriptNames(),
-            currentName = current.name,
+            currentName = store.nameOf(current),
             editorText = store.read(current),
             engineAvailable = available,
             engineMessage = if (available) {
@@ -85,7 +86,7 @@ class ShellViewModel(application: Application) : AndroidViewModel(application) {
         persist(snapshot)
         _state.update {
             it.copy(
-                currentName = file.name,
+                currentName = store.nameOf(file),
                 editorText = store.read(file),
                 scripts = scriptNames(),
                 console = it.console,
@@ -99,7 +100,7 @@ class ShellViewModel(application: Application) : AndroidViewModel(application) {
         val file = store.create(name)
         _state.update {
             it.copy(
-                currentName = file.name,
+                currentName = store.nameOf(file),
                 editorText = store.read(file),
                 scripts = scriptNames(),
             )
@@ -145,7 +146,9 @@ class ShellViewModel(application: Application) : AndroidViewModel(application) {
                 if (e == null) {
                     appendConsole("[初始化失败] nativeCreate 返回 0\n")
                 } else {
-                    code = e.eval(source)
+                    // 传入文件路径与脚本根目录：声明了 package 的脚本可据此加载同包类型。
+                    val path = snapshot.currentName?.let { store.resolve(it)?.absolutePath }
+                    code = e.eval(source, path, store.root.absolutePath)
                 }
             } catch (t: Throwable) {
                 appendConsole("[异常] ${t.message ?: t.javaClass.name}\n")
@@ -162,7 +165,7 @@ class ShellViewModel(application: Application) : AndroidViewModel(application) {
         store.save(name, snapshot.editorText)
     }
 
-    private fun scriptNames(): List<String> = store.list().map { it.name }
+    private fun scriptNames(): List<String> = store.list().map { store.nameOf(it) }
 
     private fun appendConsole(text: String) {
         if (text.isEmpty()) return

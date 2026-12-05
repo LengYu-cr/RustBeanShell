@@ -33,6 +33,14 @@ fn register_class(classes: &mut HashMap<String, ClassDef>, def: &ClassDef, outer
     }
 }
 
+/// 把实参类型编码拼成缓存键（None 用空串占位，与 `genericMethod` 的入参约定一致）。
+fn join_ty_args(args: &[Option<String>]) -> String {
+    args.iter()
+        .map(|a| a.as_deref().unwrap_or(""))
+        .collect::<Vec<_>>()
+        .join("\u{1}")
+}
+
 #[derive(Clone, Debug)]
 enum Ty {
     Unknown,
@@ -61,10 +69,30 @@ struct Ctx<'a, 'local> {
     type_scopes: Vec<Vec<TypeParamDecl>>,
     /// 当前 return 的期望类型。
     ret_stack: Vec<Option<TypeRef>>,
+    /// 当前方法帧是不是构造器：构造器只能 `return;`，不能返回值。
+    ctor_stack: Vec<bool>,
     /// 当前 this 的类型。
     this_stack: Vec<TypeRef>,
     /// Java 类型参数缓存；None 表示无法解析。
     java_cache: HashMap<String, Option<Vec<TypeParamDecl>>>,
+    /// `java::is_class` 的探测结果（含否定结果）缓存。
+    ///
+    /// 每次方法调用都会走「这个名字是不是类」的判断，而 `is_class` 走 Kotlin 反射
+    /// 逐包探测，同一个名字在一次检查里要问很多遍，必须缓存。
+    class_exists: HashMap<String, bool>,
+    /// `java::generic_method` 的结果缓存，键是（owner、方法名、实参类型编码）。
+    ///
+    /// `genericMethod` 每次都会遍历整个类层级的反射方法表，而脚本里同一种调用
+    /// （`System.currentTimeMillis()`、`list.add(x)`）会重复出现很多次。
+    generic_methods: HashMap<(String, String, String), Option<java::JavaSig>>,
+    /// `java::generic_ctor` 的结果缓存，键是（类名、实参类型编码）。
+    generic_ctors: HashMap<(String, String), Option<java::JavaSig>>,
+    /// `java::generic_field` 的结果缓存，键是（owner、字段名）。
+    generic_fields: HashMap<(String, String), Option<String>>,
+    /// `java::is_assignable` 的结果缓存，键是（源类型、目标类型）。
+    assignable: HashMap<(String, String), Option<bool>>,
+    /// `java::supertype_of` 的结果缓存，键是（源类型、目标超类型）。
+    supertypes: HashMap<(String, String), Option<String>>,
 }
 
 impl<'a, 'local> Ctx<'a, 'local> {
@@ -106,6 +134,13 @@ impl<'a, 'local> Ctx<'a, 'local> {
                 _ => {}
             }
         }
+        // 函数体/方法体里也允许 `import`（`loadDex` 之后常见）。检查期必须看得见这些
+        // 映射，否则名字会被当成「未知 Java 类」走逐包兜底探测（每个名字约 50ms）。
+        for s in stmts {
+            if !matches!(s, Stmt::Import { .. }) {
+                collect_nested_imports(s, &mut imports, &mut wildcards);
+            }
+        }
         Ctx {
             env,
             classes,
@@ -115,8 +150,15 @@ impl<'a, 'local> Ctx<'a, 'local> {
             scopes: vec![HashMap::new()],
             type_scopes: Vec::new(),
             ret_stack: Vec::new(),
+            ctor_stack: Vec::new(),
             this_stack: Vec::new(),
             java_cache: HashMap::new(),
+            class_exists: HashMap::new(),
+            generic_methods: HashMap::new(),
+            generic_ctors: HashMap::new(),
+            generic_fields: HashMap::new(),
+            assignable: HashMap::new(),
+            supertypes: HashMap::new(),
         }
     }
 
@@ -221,29 +263,37 @@ impl<'a, 'local> Ctx<'a, 'local> {
         raw.to_string()
     }
 
+    /// 带缓存的 `java::is_class`：整份脚本只探测一次每个类名。
+    fn java_class_exists(&mut self, class: &str) -> bool {
+        if let Some(v) = self.class_exists.get(class) {
+            return *v;
+        }
+        let exists = java::is_class(self.env, class);
+        self.class_exists.insert(class.to_string(), exists);
+        exists
+    }
+
     fn is_known_class(&mut self, name: &str) -> bool {
         if self.classes.contains_key(simple_name(name)) {
             return true;
         }
         let full = self.resolve_java_name(name);
-        if java::is_class(self.env, &full) {
-            return true;
-        }
-        // 通配导入：逐个尝试
-        for w in &self.wildcards {
-            let candidate = format!("{w}.{name}");
-            if java::is_class(self.env, &candidate) {
+        // 显式通配导入优先：命中就是全限定名，省掉一次逐包兜底探测（每个找不到的
+        // 简单名约 50ms）。
+        for i in 0..self.wildcards.len() {
+            let candidate = format!("{}.{name}", self.wildcards[i]);
+            if self.java_class_exists(&candidate) {
                 return true;
             }
         }
-        false
+        self.java_class_exists(&full)
     }
 
     fn java_type_params(&mut self, class: &str) -> Option<Vec<TypeParamDecl>> {
         if let Some(v) = self.java_cache.get(class) {
             return v.clone();
         }
-        let exists = java::is_class(self.env, class);
+        let exists = self.java_class_exists(class);
         if !exists {
             self.java_cache.insert(class.to_string(), None);
             return None;
@@ -260,17 +310,86 @@ impl<'a, 'local> Ctx<'a, 'local> {
         Some(params)
     }
 
+    /// 带缓存的 `java::generic_method`。
+    fn generic_method(
+        &mut self,
+        owner: &str,
+        name: &str,
+        args: &[Option<String>],
+    ) -> Option<java::JavaSig> {
+        let key = (owner.to_string(), name.to_string(), join_ty_args(args));
+        if let Some(v) = self.generic_methods.get(&key) {
+            return v.clone();
+        }
+        let v = java::generic_method(self.env, owner, name, args);
+        self.generic_methods.insert(key, v.clone());
+        v
+    }
+
+    /// 带缓存的 `java::generic_ctor`。
+    fn generic_ctor(&mut self, owner: &str, args: &[Option<String>]) -> Option<java::JavaSig> {
+        let key = (owner.to_string(), join_ty_args(args));
+        if let Some(v) = self.generic_ctors.get(&key) {
+            return v.clone();
+        }
+        let v = java::generic_ctor(self.env, owner, args);
+        self.generic_ctors.insert(key, v.clone());
+        v
+    }
+
+    /// 带缓存的 `java::generic_field`。
+    fn generic_field(&mut self, owner: &str, name: &str) -> Option<String> {
+        let key = (owner.to_string(), name.to_string());
+        if let Some(v) = self.generic_fields.get(&key) {
+            return v.clone();
+        }
+        let v = java::generic_field(self.env, owner, name);
+        self.generic_fields.insert(key, v.clone());
+        v
+    }
+
+    /// 带缓存的 `java::is_assignable`。
+    fn is_assignable(&mut self, from: &str, to: &str) -> Option<bool> {
+        let key = (from.to_string(), to.to_string());
+        if let Some(v) = self.assignable.get(&key) {
+            return *v;
+        }
+        let v = java::is_assignable(self.env, from, to);
+        self.assignable.insert(key, v);
+        v
+    }
+
+    /// 带缓存的 `java::supertype_of`。
+    fn supertype_of(&mut self, from: &str, target: &str) -> Option<String> {
+        let key = (from.to_string(), target.to_string());
+        if let Some(v) = self.supertypes.get(&key) {
+            return v.clone();
+        }
+        let v = java::supertype_of(self.env, from, target);
+        self.supertypes.insert(key, v.clone());
+        v
+    }
+
     /// 顺带把通配导入展开成完整类名。
     fn expand_name(&mut self, raw: &str) -> String {
+        // 脚本自己的类不是 Java 类，直接返回原名。否则会走 java::is_class 的逐包
+        // 探测（每个找不到的名字 ~50ms，随声明数量线性增长）。
+        if self.classes.contains_key(simple_name(raw)) {
+            return self.resolve_java_name(raw);
+        }
         let full = self.resolve_java_name(raw);
-        if full.contains('.') || java::is_class(self.env, &full) {
+        if full.contains('.') {
             return full;
         }
-        for w in &self.wildcards {
-            let candidate = format!("{w}.{raw}");
-            if java::is_class(self.env, &candidate) {
+        // 显式通配导入优先，理由同 [Self::is_known_class]。
+        for i in 0..self.wildcards.len() {
+            let candidate = format!("{}.{raw}", self.wildcards[i]);
+            if self.java_class_exists(&candidate) {
                 return candidate;
             }
+        }
+        if self.java_class_exists(&full) {
+            return full;
         }
         full
     }
@@ -385,12 +504,33 @@ impl<'a, 'local> Ctx<'a, 'local> {
             return None;
         }
         if from.dims != to.dims {
-            if from.dims > 0 && to.dims == 0 {
-                return Some(is_object(&to.raw));
+            if from.dims > to.dims {
+                if to.dims == 0 {
+                    return Some(is_object(&to.raw));
+                }
+                // `to` 仍有维度，说明当前比较的组件是数组类型（引用类型），
+                // 可以逐层剥掉再比较：`int[][]` 可赋给 `Object[]`，因为组件 `int[]` 是引用类型。
+                let f = TypeRef {
+                    raw: from.raw.clone(),
+                    args: Vec::new(),
+                    dims: from.dims - 1,
+                };
+                let t = TypeRef {
+                    raw: to.raw.clone(),
+                    args: Vec::new(),
+                    dims: to.dims - 1,
+                };
+                return self.assig(&f, &t);
             }
             return Some(false);
         }
         if from.dims > 0 {
+            // 数组协变只对引用类型元素成立。`int[]` 的元素是基本类型，
+            // 不能赋给 `Object[]`（虽然 `int` 能装箱成 `Integer`，数组不会逐元素装箱），
+            // 否则 `(Object[]) intArray` 这类强转会被误判为合法。
+            if from.dims == 1 && is_primitive(&from.raw) && !is_primitive(&to.raw) {
+                return Some(false);
+            }
             let f = TypeRef {
                 raw: from.raw.clone(),
                 args: Vec::new(),
@@ -412,18 +552,18 @@ impl<'a, 'local> Ctx<'a, 'local> {
             if fp {
                 let boxed = boxed_name(&from.raw)?;
                 let target = self.expand_name(&to.raw);
-                if !java::is_class(self.env, &target) {
+                if !self.java_class_exists(&target) {
                     return None;
                 }
-                return java::is_assignable(self.env, boxed, &target);
+                return self.is_assignable(boxed, &target);
             }
             // 引用 → 基本类型：只接受明确的包装类。
             let src = self.expand_name(&from.raw);
             let boxed = boxed_name(&to.raw)?;
-            if !java::is_class(self.env, &src) {
+            if !self.java_class_exists(&src) {
                 return None;
             }
-            return java::is_assignable(self.env, &src, boxed);
+            return self.is_assignable(&src, boxed);
         }
         if simple_name(&from.raw) == simple_name(&to.raw) {
             return Some(true);
@@ -445,10 +585,10 @@ impl<'a, 'local> Ctx<'a, 'local> {
         }
         let f = self.expand_name(&from.raw);
         let t = self.expand_name(&to.raw);
-        if !java::is_class(self.env, &f) || !java::is_class(self.env, &t) {
+        if !self.java_class_exists(&f) || !self.java_class_exists(&t) {
             return None;
         }
-        java::is_assignable(self.env, &f, &t)
+        self.is_assignable(&f, &t)
     }
 
     fn script_supertypes(&self, name: &str) -> Vec<String> {
@@ -476,19 +616,21 @@ impl<'a, 'local> Ctx<'a, 'local> {
     }
 
     fn find_script_method(
-        &self,
+        &mut self,
         def: &ClassDef,
         name: &str,
-        argc: usize,
+        arg_tys: &[Ty],
         is_static: bool,
     ) -> Option<Rc<MethodDef>> {
+        let argc = arg_tys.len();
         let mut cur = Some(def.name.clone());
         let mut seen = HashSet::new();
+        let mut cands: Vec<Rc<MethodDef>> = Vec::new();
         while let Some(cname) = cur {
             if !seen.insert(cname.clone()) {
                 break;
             }
-            let d = match self.classes.get(simple_name(&cname)) {
+            let d = match self.classes.get(simple_name(&cname)).cloned() {
                 Some(d) => d,
                 None => break,
             };
@@ -499,18 +641,102 @@ impl<'a, 'local> Ctx<'a, 'local> {
                 if is_static && !m.is_static {
                     continue;
                 }
-                let arity = if m.varargs {
-                    argc + 1 >= m.params.len()
-                } else {
-                    argc == m.params.len()
-                };
-                if arity {
-                    return Some(m.clone());
+                if arity_matches(m.params.len(), m.varargs, argc) {
+                    cands.push(m.clone());
                 }
             }
             cur = d.super_name.clone();
         }
-        None
+        self.pick_script_overload(&cands, arg_tys)
+    }
+
+    fn find_script_ctor(&mut self, def: &ClassDef, arg_tys: &[Ty]) -> Option<Rc<MethodDef>> {
+        let cands: Vec<Rc<MethodDef>> = def
+            .ctors
+            .iter()
+            .filter(|c| arity_matches(c.params.len(), c.varargs, arg_tys.len()))
+            .cloned()
+            .collect();
+        self.pick_script_overload(&cands, arg_tys)
+    }
+
+    /// 按实参类型挑选最匹配的脚本重载（同运行期 `pick_overload` 的思路，只是这里只有静态类型）。
+    /// 所有候选都不兼容时退回第一个 arity 匹配，让调用点照旧报错而不是静默跳过检查。
+    fn pick_script_overload(
+        &mut self,
+        cands: &[Rc<MethodDef>],
+        arg_tys: &[Ty],
+    ) -> Option<Rc<MethodDef>> {
+        let mut best: Option<(i32, Rc<MethodDef>)> = None;
+        for m in cands {
+            if let Some(s) = self.score_script_params(&m.params, m.varargs, arg_tys) {
+                if best.as_ref().map_or(true, |(b, _)| s > *b) {
+                    best = Some((s, m.clone()));
+                }
+            }
+        }
+        best.map(|(_, m)| m).or_else(|| cands.first().cloned())
+    }
+
+    /// 脚本重载打分；`None` 表示该候选的形参与实参不兼容。
+    fn score_script_params(
+        &mut self,
+        params: &[Param],
+        varargs: bool,
+        arg_tys: &[Ty],
+    ) -> Option<i32> {
+        if !varargs {
+            if params.len() != arg_tys.len() {
+                return None;
+            }
+            let mut total = 0;
+            for (p, a) in params.iter().zip(arg_tys.iter()) {
+                total += self.score_script_arg(&p.ty, a)?;
+            }
+            return Some(total);
+        }
+        let fixed = params.len().checked_sub(1)?;
+        if arg_tys.len() < fixed {
+            return None;
+        }
+        let mut total = 0;
+        for i in 0..fixed {
+            total += self.score_script_arg(&params[i].ty, &arg_tys[i])?;
+        }
+        let arr_ty = &params[fixed].ty;
+        let elem_ty = TypeRef {
+            raw: arr_ty.raw.clone(),
+            args: arr_ty.args.clone(),
+            dims: arr_ty.dims.saturating_sub(1),
+        };
+        // 末位实参本身就是数组时按整体传入，优先于逐个展开。
+        if arg_tys.len() == params.len() {
+            if let Some(s) = self.score_script_arg(arr_ty, &arg_tys[fixed]) {
+                return Some(total + s + 2);
+            }
+        }
+        for a in &arg_tys[fixed..] {
+            total += self.score_script_arg(&elem_ty, a)?;
+        }
+        Some(total)
+    }
+
+    /// 单个形参与实参的匹配度：完全一致最高，引用可赋值次之，类型未知最弱。
+    fn score_script_arg(&mut self, param: &TypeRef, arg: &Ty) -> Option<i32> {
+        match arg {
+            Ty::Null => return Some(1),
+            Ty::Unknown | Ty::Lambda => return Some(2),
+            _ => {}
+        }
+        let src = self.ty_ref(arg)?;
+        if same_raw(&strip_args(&src).raw, &strip_args(param).raw) && src.dims == param.dims {
+            return Some(8);
+        }
+        match self.assig(&src, param) {
+            Some(true) => Some(5),
+            Some(false) => None,
+            None => Some(3),
+        }
     }
 
     /// 求 src 作为 target 超类型时的实际泛型形态。
@@ -533,7 +759,7 @@ impl<'a, 'local> Ctx<'a, 'local> {
             None => {
                 let from = self.expand_name(&t.raw);
                 let want = self.expand_name(target);
-                let enc = java::supertype_of(self.env, &from, &want)?;
+                let enc = self.supertype_of(&from, &want)?;
                 let mut view = parse_type_str(&enc)?;
                 // 反射只按原始类查找，超类型视图里残留的类型变量需用源实参具体化。
                 if !t.args.is_empty() {
@@ -783,7 +1009,15 @@ impl<'a, 'local> Ctx<'a, 'local> {
         }
         self.type_scopes.pop();
         for n in &def.nested {
-            self.check_class(n)?;
+            if n.is_static {
+                // 静态嵌套类在静态上下文中，看不到外部类的类型参数
+                self.check_class(n)?;
+            } else {
+                // 非静态内部类可以引用外部类的类型参数，检查期间保留外层作用域
+                self.type_scopes.push(def.type_params.clone());
+                self.check_class(n)?;
+                self.type_scopes.pop();
+            }
         }
         Ok(())
     }
@@ -808,7 +1042,9 @@ impl<'a, 'local> Ctx<'a, 'local> {
             self.check_type_ref(r)?;
         }
         self.ret_stack.push(ret);
+        self.ctor_stack.push(is_ctor);
         let result = self.check_block(&m.body);
+        self.ctor_stack.pop();
         self.ret_stack.pop();
         self.scopes.pop();
         self.this_stack.pop();
@@ -864,7 +1100,9 @@ impl<'a, 'local> Ctx<'a, 'local> {
                         if !item.ty.args.is_empty() || item.ty.dims > 0 {
                             return Err(format!("var cannot declare type parameters or array dimensions: {}", item.name));
                         }
-                        if var_count > 1 {
+                        // Java 规定 var 只能单独声明：既不能出现多个 var，
+                        // 也不能和显式类型的变量混在同一条声明里（`int a = 1, var b = 2`）。
+                        if var_count > 0 && items.len() > 1 {
                             return Err("var cannot be used in a multi-variable declaration".to_string());
                         }
                         let Some(init) = &item.init else {
@@ -981,6 +1219,14 @@ impl<'a, 'local> Ctx<'a, 'local> {
             } => {
                 let snap = self.snapshot_assignments();
                 let iter_ty = self.infer(iter)?;
+                // Java 里 String 既不是数组也不是 Iterable，不能用于增强 for。
+                if matches!(&iter_ty, Ty::Ref(r) if r.dims == 0 && simple_name(&r.raw) == "String") {
+                    return Err(
+                        "for-each not applicable to expression type: java.lang.String, \
+                         required array or java.lang.Iterable"
+                            .to_string(),
+                    );
+                }
                 let elem = self.element_type(&iter_ty);
                 self.scopes.push(HashMap::new());
                 let var_ty = match ty {
@@ -1015,6 +1261,10 @@ impl<'a, 'local> Ctx<'a, 'local> {
                 Ok(())
             }
             Stmt::Return(e) => {
+                // 构造器没有返回值，Java 只允许 `return;`（JLS 14.15）。
+                if e.is_some() && self.ctor_stack.last().copied().unwrap_or(false) {
+                    return Err("return value not allowed in a constructor".to_string());
+                }
                 if let Some(expr) = e {
                     let t = self.infer(expr)?;
                     let expected = self.ret_stack.last().cloned().flatten();
@@ -1048,10 +1298,22 @@ impl<'a, 'local> Ctx<'a, 'local> {
                 finally,
             } => {
                 let snap = self.snapshot_assignments();
+                // 资源变量对整个 try 语句（body / catch / finally）可见，
+                // 与运行时 exec_try 的声明一致；不声明的话 body 里 r.foo() 只剩 Unknown。
+                self.scopes.push(HashMap::new());
                 for r in resources {
-                    self.infer(&r.init)?;
+                    let t = self.infer(&r.init)?;
+                    let ty = self.ty_ref(&t).unwrap_or_else(|| TypeRef::new("Object"));
+                    self.declare_var(&r.name, ty);
                 }
-                self.check_stmt(body)?;
+                // 只有 body 检查失败时才 pop：失败会经 `?` 立即返回，catch / finally
+                // 都不会被检查，pop 只是清栈；成功路径必须把资源作用域留到 finally 检查完，
+                // 否则 catch / finally 里看不到资源变量（JLS 14.20.3：资源变量作用域覆盖整个 try 语句）。
+                let body_res = self.check_stmt(body);
+                if body_res.is_err() {
+                    self.scopes.pop();
+                }
+                body_res?;
                 // try 正常结束后，任一 catch 也可能结束，取交集。
                 let mut state = self.snapshot_assignments();
                 for c in catches {
@@ -1069,10 +1331,12 @@ impl<'a, 'local> Ctx<'a, 'local> {
                     state = intersect_snapshots(&state, &self.snapshot_assignments());
                 }
                 self.restore_assignments(&state);
-                if let Some(f) = finally {
-                    self.check_stmt(f)?;
-                }
-                Ok(())
+                let fin = match finally {
+                    Some(f) => self.check_stmt(f),
+                    None => Ok(()),
+                };
+                self.scopes.pop();
+                fin
             }
             Stmt::Switch { subject, sections } => {
                 self.infer(subject)?;
@@ -1134,7 +1398,18 @@ impl<'a, 'local> Ctx<'a, 'local> {
             Stmt::Func(f) => self.check_func(f),
             Stmt::Class(d) => self.check_class(d),
             Stmt::Labeled { body, .. } => self.check_stmt(body),
-            Stmt::Break(_) | Stmt::Continue(_) | Stmt::Import { .. } => Ok(()),
+            Stmt::Synchronized { lock, body } => {
+                let t = self.infer(lock)?;
+                // Java 要求锁表达式是引用类型（基本类型不会被自动装箱）。
+                if let Ty::Prim(p) = &t {
+                    return Err(format!(
+                        "unexpected type: {p} cannot be used as a monitor \
+                         (synchronized requires a reference)"
+                    ));
+                }
+                self.check_stmt(body)
+            }
+            Stmt::Break(_) | Stmt::Continue(_) | Stmt::Import { .. } | Stmt::Package(_) => Ok(()),
         }
     }
 
@@ -1277,6 +1552,7 @@ impl<'a, 'local> Ctx<'a, 'local> {
             } => self.infer_call_ex(callee, args, Some(type_args)),
             Expr::New(t, args) => self.infer_new(t, args),
             Expr::NewAnon { base, args, def } => {
+                self.check_anon_base(base)?;
                 let ty = self.infer_new(base, args)?;
                 self.check_class(def)?;
                 Ok(ty)
@@ -1305,7 +1581,9 @@ impl<'a, 'local> Ctx<'a, 'local> {
                     self.infer(i)?;
                 }
                 let mut t = elem_type.clone();
-                t.dims += 1;
+                // `new int[3][2]` 是二维数组；只有 `new int[]{...}` 这种省略维度的字面量形式
+                // 才按一维处理（此时 dims 为空）。
+                t.dims += if dims.is_empty() { 1 } else { dims.len() };
                 Ok(Ty::Ref(t))
             }
             Expr::Member(obj, name) => self.infer_member(obj, name),
@@ -1526,6 +1804,26 @@ impl<'a, 'local> Ctx<'a, 'local> {
         None
     }
 
+    /// 匿名类体支持脚本类 / 脚本接口 / Java 接口 / Java 类（非 final）。
+    ///
+    /// Java 类由宿主动态生成真实子类（见 `RBSH_SUBCLASS_BRIDGE.md`），因此静态期
+    /// 只需挡住 `final` 类；构造器实参匹配交给 `infer_new`，运行期再兜一次。
+    fn check_anon_base(&mut self, base: &TypeRef) -> Result<(), String> {
+        if self.classes.contains_key(simple_name(&base.raw)) {
+            return Ok(());
+        }
+        let full = self.expand_name(&base.raw);
+        if self.java_class_exists(&full) && !java::is_interface(self.env, &full) {
+            if java::is_final(self.env, &full) {
+                return Err(format!(
+                    "an anonymous class cannot extend the final Java class {}",
+                    base.raw
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn infer_new(&mut self, t: &TypeRef, args: &[Expr]) -> Result<Ty, String> {
         self.check_type_ref(t)?;
         let mut arg_tys = Vec::with_capacity(args.len());
@@ -1534,7 +1832,7 @@ impl<'a, 'local> Ctx<'a, 'local> {
         }
         if let Some(def) = self.classes.get(simple_name(&t.raw)).cloned() {
             let class_map = class_arg_map(&def, &t.args);
-            if let Some(ctor) = find_script_ctor(&def, arg_tys.len()) {
+            if let Some(ctor) = self.find_script_ctor(&def, &arg_tys) {
                 for (i, p) in ctor.params.iter().enumerate() {
                     if let Some(a) = arg_tys.get(i) {
                         let pt = subst_type(&p.ty, &class_map);
@@ -1552,7 +1850,7 @@ impl<'a, 'local> Ctx<'a, 'local> {
         }
         let owner = self.expand_name(&t.raw);
         let arg_names: Vec<Option<String>> = arg_tys.iter().map(|a| self.raw_of_ty(a)).collect();
-        if let Some(sig) = java::generic_ctor(self.env, &owner, &arg_names) {
+        if let Some(sig) = self.generic_ctor(&owner, &arg_names) {
             let class_params = self.java_type_params(&owner).unwrap_or_default();
             let class_map = java_arg_map(&class_params, &t.args);
             let tparams = java_tparams(&sig.type_params);
@@ -1696,7 +1994,19 @@ impl<'a, 'local> Ctx<'a, 'local> {
                 bound.display()
             ));
         }
-        if let Some(false) = self.assig(&src_ref, bound) {
+        // 数组形参 `T[]` 捕获后是 `CAP#1[]`：javac 按「实参去掉一维后的组件类型能否
+        // 赋给下界」判定，而不是拿整个数组和下界比 —— `Integer[]` 可以传给
+        // `? super Number` 的 `T[]`，但 `Object[]` 不能传给 `? super Integer`。
+        let cmp = if param.dims > 0 && src_ref.dims > 0 {
+            TypeRef {
+                raw: src_ref.raw.clone(),
+                args: src_ref.args.clone(),
+                dims: src_ref.dims - 1,
+            }
+        } else {
+            src_ref.clone()
+        };
+        if let Some(false) = self.assig(&cmp, bound) {
             return Err(format!(
                 "{}: {} cannot be converted to the lower bound of ? super {}",
                 ctx,
@@ -1766,7 +2076,7 @@ impl<'a, 'local> Ctx<'a, 'local> {
 
         // 脚本类方法
         if let Some(def) = self.classes.get(simple_name(&owner)).cloned() {
-            if let Some(m) = self.find_script_method(&def, name, arg_tys.len(), is_static) {
+            if let Some(m) = self.find_script_method(&def, name, &arg_tys, is_static) {
                 let class_map = class_arg_map(&def, &recv_args);
                 let params: Vec<TypeRef> = m
                     .params
@@ -1802,7 +2112,7 @@ impl<'a, 'local> Ctx<'a, 'local> {
         }
 
         let arg_names: Vec<Option<String>> = arg_tys.iter().map(|a| self.raw_of_ty(a)).collect();
-        if let Some(sig) = java::generic_method(self.env, &owner, name, &arg_names) {
+        if let Some(sig) = self.generic_method(&owner, name, &arg_names) {
             let class_params = self.java_type_params(&owner).unwrap_or_default();
             let class_map = java_arg_map(&class_params, &recv_args);
             let params: Vec<TypeRef> = sig
@@ -1885,7 +2195,7 @@ impl<'a, 'local> Ctx<'a, 'local> {
                 }
                 if self.is_known_class(n) {
                     let owner = self.expand_name(n);
-                    if let Some(enc) = java::generic_field(self.env, &owner, name) {
+                    if let Some(enc) = self.generic_field(&owner, name) {
                         if let Some(t) = parse_type_str(&enc) {
                             return Ok(Ty::Ref(t));
                         }
@@ -1917,7 +2227,7 @@ impl<'a, 'local> Ctx<'a, 'local> {
                 return Ok(Ty::Unknown);
             }
             let owner = self.expand_name(&t.raw);
-            if let Some(enc) = java::generic_field(self.env, &owner, name) {
+            if let Some(enc) = self.generic_field(&owner, name) {
                 if let Some(ft) = parse_type_str(&enc) {
                     let cps = self.java_type_params(&owner).unwrap_or_default();
                     let cmap = java_arg_map(&cps, &t.args);
@@ -2211,15 +2521,12 @@ fn unify(
     }
 }
 
-fn find_script_ctor(def: &ClassDef, argc: usize) -> Option<Rc<MethodDef>> {
-    def.ctors.iter().find(|c| {
-        let arity = if c.varargs {
-            argc + 1 >= c.params.len()
-        } else {
-            argc == c.params.len()
-        };
-        arity
-    }).cloned()
+fn arity_matches(params: usize, varargs: bool, argc: usize) -> bool {
+    if varargs {
+        argc + 1 >= params
+    } else {
+        argc == params
+    }
 }
 
 // ---------------------------------------------------------------- 类型字符串解析
@@ -2298,4 +2605,113 @@ fn parse_type_arg_str(s: &str) -> Option<TypeArg> {
         });
     }
     Some(TypeArg::Concrete(parse_type_str(s)?))
+}
+
+/// 递归收集嵌套在函数体/方法体/初始化块里的 `import`。
+///
+/// 顶层 import 已在调用方登记过，这里用 `or_insert` / 去重追加，保证顶层优先；
+/// 目的只是让检查期能把这些简单名展开成全限定名，从而跳过 Java 逐包探测。
+fn collect_nested_imports(
+    stmt: &Stmt,
+    imports: &mut HashMap<String, String>,
+    wildcards: &mut Vec<String>,
+) {
+    match stmt {
+        Stmt::Import { name, is_static } => {
+            if *is_static {
+                return;
+            }
+            if let Some(pkg) = name.strip_suffix(".*") {
+                if !wildcards.iter().any(|w| w == pkg) {
+                    wildcards.push(pkg.to_string());
+                }
+            } else if let Some(simple) = name.rsplit('.').next() {
+                imports.entry(simple.to_string()).or_insert_with(|| name.clone());
+            }
+        }
+        Stmt::Block(v) => {
+            for s in v {
+                collect_nested_imports(s, imports, wildcards);
+            }
+        }
+        Stmt::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            collect_nested_imports(then_branch, imports, wildcards);
+            if let Some(e) = else_branch {
+                collect_nested_imports(e, imports, wildcards);
+            }
+        }
+        Stmt::While { body, .. }
+        | Stmt::DoWhile { body, .. }
+        | Stmt::Labeled { body, .. }
+        | Stmt::Synchronized { body, .. } => {
+            collect_nested_imports(body, imports, wildcards);
+        }
+        Stmt::For { init, body, .. } => {
+            if let Some(i) = init {
+                collect_nested_imports(i, imports, wildcards);
+            }
+            collect_nested_imports(body, imports, wildcards);
+        }
+        Stmt::ForEach { body, .. } => collect_nested_imports(body, imports, wildcards),
+        Stmt::Try {
+            body,
+            catches,
+            finally,
+            ..
+        } => {
+            collect_nested_imports(body, imports, wildcards);
+            for c in catches {
+                for s in &c.body {
+                    collect_nested_imports(s, imports, wildcards);
+                }
+            }
+            if let Some(f) = finally {
+                collect_nested_imports(f, imports, wildcards);
+            }
+        }
+        Stmt::Switch { sections, .. } => {
+            for sec in sections {
+                let body = match sec {
+                    SwitchSection::Case { body, .. } | SwitchSection::Default { body, .. } => body,
+                };
+                for s in body {
+                    collect_nested_imports(s, imports, wildcards);
+                }
+            }
+        }
+        Stmt::Func(f) => {
+            for s in &f.body {
+                collect_nested_imports(s, imports, wildcards);
+            }
+        }
+        Stmt::Class(c) => collect_class_imports(c, imports, wildcards),
+        _ => {}
+    }
+}
+
+fn collect_class_imports(
+    c: &ClassDef,
+    imports: &mut HashMap<String, String>,
+    wildcards: &mut Vec<String>,
+) {
+    for m in c.methods.iter().chain(c.ctors.iter()) {
+        for s in &m.body {
+            collect_nested_imports(s, imports, wildcards);
+        }
+    }
+    for s in &c.static_init {
+        collect_nested_imports(s, imports, wildcards);
+    }
+    for b in &c.instance_init {
+        for s in &b.body {
+            collect_nested_imports(s, imports, wildcards);
+        }
+    }
+    for n in &c.nested {
+        collect_class_imports(n, imports, wildcards);
+    }
 }

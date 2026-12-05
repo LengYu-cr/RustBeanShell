@@ -11,7 +11,8 @@ pub enum Tok {
     /// 带 `f`/`F` 后缀的浮点字面量（float）。
     Float32(f32),
     Str(String),
-    Char(char),
+    /// 字符字面量，按 Java 的 16 位语义保存（可能是孤立代理项）。
+    Char(u16),
     P(P),
     Eof,
 }
@@ -255,36 +256,42 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, String> {
             if i >= chars.len() {
                 return Err(format!("Parse error at line {line}: Unclosed character literal"));
             }
-            let mut ch = chars[i];
-            if ch == '\\' {
+            // Java 的 char 是 16 位，允许孤立代理项（`'\uD800'`）；Rust 的 char 不行，
+            // 所以字面量直接按 u16 保存，超出 BMP 才报错。
+            let mut code = chars[i] as u32;
+            if chars[i] == '\\' {
                 i += 1;
                 if i >= chars.len() {
                     return Err(format!("Parse error at line {line}: Unclosed character literal"));
                 }
-                ch = match chars[i] {
-                    'n' => '\n',
-                    't' => '\t',
-                    'r' => '\r',
-                    'b' => '\u{8}',
-                    'f' => '\u{c}',
-                    '0' => '\0',
-                    '\\' => '\\',
-                    '\'' => '\'',
-                    '"' => '"',
+                code = match chars[i] {
+                    'n' => 10,
+                    't' => 9,
+                    'r' => 13,
+                    'b' => 8,
+                    'f' => 12,
+                    '0' => 0,
+                    '\\' => 92,
+                    '\'' => 39,
+                    '"' => 34,
                     'u' => {
                         let mut hex = String::new();
                         for _ in 0..4 {
                             i += 1;
                             if i < chars.len() {
                                 hex.push(chars[i]);
+                            } else {
+                                return Err(format!("Parse error at line {line}: Illegal unicode escape"));
                             }
                         }
-                        match u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
-                            Some(uc) => uc,
-                            None => return Err(format!("Parse error at line {line}: Illegal unicode escape")),
+                        match u16::from_str_radix(&hex, 16) {
+                            Ok(v) => v as u32,
+                            Err(_) => {
+                                return Err(format!("Parse error at line {line}: Illegal unicode escape"))
+                            }
                         }
                     }
-                    other => other,
+                    other => other as u32,
                 };
             }
             i += 1;
@@ -292,6 +299,12 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, String> {
                 return Err(format!("Parse error at line {line}: Unclosed character literal"));
             }
             i += 1;
+            let ch = match u16::try_from(code) {
+                Ok(v) => v,
+                Err(_) => {
+                    return Err(format!("Parse error at line {line}: character literal out of range"))
+                }
+            };
             out.push(Token {
                 tok: Tok::Char(ch),
                 line: start_line,
@@ -434,7 +447,15 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, String> {
                                 .map_err(|_| format!("Parse error at line {line}: Illegal floating-point number {text}"))?,
                         )
                     } else {
-                        Tok::Int(parse_int(cleaned)?)
+                        let v = parse_int(cleaned)?;
+                        // Java：十进制 int 字面量上限是 2147483647；
+                        // `-2147483648` 是「一元负号 + 2147483648」的合法特例，交给 parser 判定。
+                        if !is_octal && v > i32::MAX as i64 + 1 {
+                            return Err(format!(
+                                "Parse error at line {line}: integer number too large"
+                            ));
+                        }
+                        Tok::Int(v)
                     }
                 }
             };

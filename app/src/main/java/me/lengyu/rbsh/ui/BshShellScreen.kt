@@ -388,7 +388,7 @@ private fun NewScriptDialog(
                 value = name,
                 onValueChange = { name = it },
                 label = { Text("文件名") },
-                suffix = { Text(".bsh") },
+                suffix = { Text(".java") },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )
