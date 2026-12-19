@@ -75,23 +75,63 @@ pub enum P {
 pub struct Token {
     pub tok: Tok,
     pub line: usize,
+    /// 这个 token 前面是否有空白或注释（区分 `yield(1)` 与 `yield (1)`）。
+    pub ws_before: bool,
 }
 
-pub fn tokenize(src: &str) -> Result<Vec<Token>, String> {
+fn starts_with_chars(chars: &[char], i: usize, pat: &[char]) -> bool {
+    chars.get(i..i + pat.len()).map_or(false, |w| w == pat)
+}
+
+fn push_tok(
+    out: &mut Vec<Token>,
+    cols: &mut Vec<usize>,
+    ws_before: &mut bool,
+    start: usize,
+    line_starts: &[usize],
+    tok: Token,
+) {
+    let tok = Token {
+        ws_before: *ws_before,
+        ..tok
+    };
+    *ws_before = false;
+    // start 所在行的行首下标：line_starts 单调递增，取不超过 start 的最后一个。
+    let ls = line_starts.partition_point(|&s| s <= start) - 1;
+    cols.push(start - line_starts[ls] + 1);
+    out.push(tok);
+}
+
+/// 分词，同时返回每个 token 首字符的列号（从 1 开始，按 Unicode 字符计），与 token 一一对应。
+pub fn tokenize_with_cols(src: &str) -> Result<(Vec<Token>, Vec<usize>), String> {
     let chars: Vec<char> = src.chars().collect();
+    let mut line_starts: Vec<usize> = vec![0];
+    for (k, c) in chars.iter().enumerate() {
+        if *c == '\n' {
+            line_starts.push(k + 1);
+        }
+    }
+    let mut cols = Vec::new();
     let mut i = 0usize;
     let mut line = 1usize;
     let mut out = Vec::new();
+    // 当前位置前面是否隔了空白或注释
+    let mut ws_before = false;
+    // 当前 token 首字符的下标，用来算列号。
+    let mut tok_start = 0usize;
 
     while i < chars.len() {
+        tok_start = i;
         let c = chars[i];
         if c == '\n' {
             line += 1;
             i += 1;
+            ws_before = true;
             continue;
         }
         if c.is_whitespace() {
             i += 1;
+            ws_before = true;
             continue;
         }
         // 注释
@@ -102,6 +142,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, String> {
                 while i < chars.len() && chars[i] != '\n' {
                     i += 1;
                 }
+                ws_before = true;
                 continue;
             }
             if n == '*' {
@@ -113,6 +154,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, String> {
                     }
                     if chars[i] == '*' && chars[i + 1] == '/' {
                         i += 2;
+                        ws_before = true;
                         closed = true;
                         break;
                     }
@@ -121,6 +163,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, String> {
                 if !closed {
                     return Err(format!("Parse error at line {line}: Unclosed block comment"));
                 }
+                ws_before = true;
                 continue;
             }
         }
@@ -174,7 +217,8 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, String> {
             }
             let text = strip_text_block(&raw);
             let text = unescape_text_block(&text)?;
-            out.push(Token {
+            push_tok(&mut out, &mut cols, &mut ws_before, tok_start, &line_starts, Token {
+                ws_before: false,
                 tok: Tok::Str(text),
                 line: start_line,
             });
@@ -196,6 +240,13 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, String> {
                 if ch == '\n' {
                     line += 1;
                 }
+                // Java 的字符串字面量不能跨行。漏写右引号时若继续往下扫，会吞到
+                // 下一行（甚至很远处）的引号，报错位置离真正的错误很远，所以直接报未闭合。
+                if ch == '\n' || ch == '\r' {
+                    return Err(format!(
+                        "Parse error at line {start_line}: unclosed string literal"
+                    ));
+                }
                 if ch == '\\' {
                     i += 1;
                     if i >= chars.len() {
@@ -208,30 +259,25 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, String> {
                         'r' => s.push('\r'),
                         'b' => s.push('\u{8}'),
                         'f' => s.push('\u{c}'),
-                        '0' => s.push('\0'),
+                        '0'..='7' => {
+                            let (v, last) = read_octal_escape(&chars, i, line)?;
+                            s.push(v as char);
+                            i = last;
+                        }
                         '\\' => s.push('\\'),
                         '"' => s.push('"'),
                         '\'' => s.push('\''),
                         's' => s.push(' '),
                         'u' => {
-                            let mut hex = String::new();
-                            for _ in 0..4 {
-                                i += 1;
-                                if i < chars.len() {
-                                    hex.push(chars[i]);
-                                }
-                            }
-                            match u32::from_str_radix(&hex, 16)
-                                .ok()
-                                .and_then(char::from_u32)
-                            {
-                                Some(uc) => s.push(uc),
-                                None => return Err(format!("Parse error at line {line}: Illegal unicode escape")),
-                            }
+                            let (unit, last) = read_unicode_escape(&chars, i, line)?;
+                            i = push_code_unit(&mut s, &chars, unit, last);
                         }
+                        // Java 对未知转义直接报编译错误，不能原样保留（否则 `"\101"` 这类
+                        // 拼写错误会静默变成别的内容）。
                         _ => {
-                            s.push('\\');
-                            s.push(e);
+                            return Err(format!(
+                                "Parse error at line {line}: Illegal escape character: \\{e}"
+                            ))
                         }
                     }
                     i += 1;
@@ -243,7 +289,8 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, String> {
             if !closed {
                 return Err(format!("Parse error at line {start_line}: Unclosed string literal"));
             }
-            out.push(Token {
+            push_tok(&mut out, &mut cols, &mut ws_before, tok_start, &line_starts, Token {
+                ws_before: false,
                 tok: Tok::Str(s),
                 line: start_line,
             });
@@ -270,7 +317,11 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, String> {
                     'r' => 13,
                     'b' => 8,
                     'f' => 12,
-                    '0' => 0,
+                    '0'..='7' => {
+                        let (v, last) = read_octal_escape(&chars, i, line)?;
+                        i = last;
+                        v as u32
+                    }
                     '\\' => 92,
                     '\'' => 39,
                     '"' => 34,
@@ -291,7 +342,11 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, String> {
                             }
                         }
                     }
-                    other => other as u32,
+                    other => {
+                        return Err(format!(
+                            "Parse error at line {line}: Illegal escape character: \\{other}"
+                        ))
+                    }
                 };
             }
             i += 1;
@@ -305,7 +360,8 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, String> {
                     return Err(format!("Parse error at line {line}: character literal out of range"))
                 }
             };
-            out.push(Token {
+            push_tok(&mut out, &mut cols, &mut ws_before, tok_start, &line_starts, Token {
+                ws_before: false,
                 tok: Tok::Char(ch),
                 line: start_line,
             });
@@ -323,6 +379,13 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, String> {
                     i += 1;
                 }
                 let text: String = chars[hs..i].iter().filter(|ch| **ch != '_').collect();
+                // 十六进制浮点（`0x1p3`、`0x1.8p1`）不支持：单独报错，否则会被拆成
+                // 整数 `0x1` 加上标识符 `p3` / 小数 `.8p1`，报出不相干的错误。
+                if i < chars.len() && matches!(chars[i], '.' | 'p' | 'P') {
+                    return Err(format!(
+                        "Parse error at line {start_line}: hexadecimal floating-point literals are not supported"
+                    ));
+                }
                 // 十六进制字面量可带 `L` 后缀；`0xFFFFFFFFFFFFFFFFL` 是 -1L。
                 let mut is_long = false;
                 if i < chars.len() && matches!(chars[i], 'l' | 'L') {
@@ -335,13 +398,16 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, String> {
                     Tok::Long(v as i64)
                 } else {
                     // 无后缀时按 32 位补码解释：`0xFFFFFFFF` 是 int 的 -1。
-                    Tok::Int(if v <= u32::MAX as u64 {
-                        (v as u32) as i32 as i64
-                    } else {
-                        v as i64
-                    })
+                    // 超过 32 位在 Java 里同样是编译错误（`0x1FFFFFFFF` too large）。
+                    if v > u32::MAX as u64 {
+                        return Err(format!(
+                            "Parse error at line {line}: integer number too large"
+                        ));
+                    }
+                    Tok::Int((v as u32) as i32 as i64)
                 };
-                out.push(Token {
+                push_tok(&mut out, &mut cols, &mut ws_before, tok_start, &line_starts, Token {
+                    ws_before: false,
                     tok,
                     line: start_line,
                 });
@@ -363,14 +429,15 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, String> {
                     .map_err(|_| format!("Parse error at line {line}: Illegal binary number"))?;
                 let tok = if is_long {
                     Tok::Long(v as i64)
+                } else if v > u32::MAX as u64 {
+                    return Err(format!(
+                        "Parse error at line {line}: integer number too large"
+                    ));
                 } else {
-                    Tok::Int(if v <= u32::MAX as u64 {
-                        (v as u32) as i32 as i64
-                    } else {
-                        v as i64
-                    })
+                    Tok::Int((v as u32) as i32 as i64)
                 };
-                out.push(Token {
+                push_tok(&mut out, &mut cols, &mut ws_before, tok_start, &line_starts, Token {
+                    ws_before: false,
                     tok,
                     line: start_line,
                 });
@@ -408,9 +475,14 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, String> {
                 Some(_) => &text[..text.len() - 1],
                 None => &text[..],
             };
-            // 数字分隔符 `_` 不参与解析
-            let cleaned: String = text_wo_suffix.chars().filter(|c| *c != '_').collect();
-            let cleaned = cleaned.as_str();
+            // 数字分隔符 `_` 不参与解析；没有分隔符时直接借用原串，不再分配。
+            let cleaned_owned: String;
+            let cleaned: &str = if text_wo_suffix.contains('_') {
+                cleaned_owned = text_wo_suffix.chars().filter(|c| *c != '_').collect();
+                &cleaned_owned
+            } else {
+                text_wo_suffix
+            };
             // java 八进制：以 0 开头、长度大于 1 的纯数字整数
             let is_octal =
                 !is_float && cleaned.len() > 1 && cleaned.starts_with('0');
@@ -426,40 +498,77 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, String> {
                         .map_err(|_| format!("Parse error at line {line}: Illegal integer {text}"))
                 }
             };
+            // `-9223372036854775808L` 是「一元负号 + 9223372036854775808L」的合法特例，
+            // 字面量本身超出 long 上限：按 u64 解析，前一个 token 是 `-` 时用 i64::MIN 标记
+            // 交给 parser 折叠，否则按 Java 报错。十六进制 / 二进制字面量不受此限。
+            let parse_long = |s: &str, octal: bool| -> Result<i64, String> {
+                if !octal {
+                    if let Ok(v) = s.parse::<u64>() {
+                        if v <= i64::MAX as u64 {
+                            return Ok(v as i64);
+                        }
+                        if v == i64::MIN as u64
+                            && matches!(out.last().map(|t| &t.tok), Some(Tok::P(P::Minus)))
+                        {
+                            return Ok(i64::MIN);
+                        }
+                    }
+                    return Err(format!("Parse error at line {line}: integer number too large"));
+                }
+                parse_int(s)
+            };
             let tok = match suffix {
-                Some('l') => Tok::Long(parse_int(cleaned)?),
+                Some('l') => Tok::Long(parse_long(cleaned, is_octal)?),
                 // `f`/`F` 后缀是 float，`d`/`D` 后缀是 double（Java 语义）。
-                Some('f') => Tok::Float32(
+                Some('f') => Tok::Float32(check_f32(
                     cleaned
                         .parse::<f32>()
                         .map_err(|_| format!("Parse error at line {line}: Illegal floating-point number {text}"))?,
-                ),
-                Some('d') => Tok::Float(
+                    &text,
+                    line,
+                )?),
+                Some('d') => Tok::Float(check_f64(
                     cleaned
                         .parse::<f64>()
                         .map_err(|_| format!("Parse error at line {line}: Illegal floating-point number {text}"))?,
-                ),
+                    &text,
+                    line,
+                )?),
                 _ => {
                     if is_float {
-                        Tok::Float(
+                        Tok::Float(check_f64(
                             cleaned
                                 .parse::<f64>()
                                 .map_err(|_| format!("Parse error at line {line}: Illegal floating-point number {text}"))?,
-                        )
+                            &text,
+                            line,
+                        )?)
                     } else {
                         let v = parse_int(cleaned)?;
-                        // Java：十进制 int 字面量上限是 2147483647；
-                        // `-2147483648` 是「一元负号 + 2147483648」的合法特例，交给 parser 判定。
-                        if !is_octal && v > i32::MAX as i64 + 1 {
-                            return Err(format!(
-                                "Parse error at line {line}: integer number too large"
-                            ));
+                        // 三种进制对无后缀 int 字面量的上限规则与 Java 对齐：
+                        // 十进制上限是 2147483647（`-2147483648` 是「一元负号 + 2147483648」
+                        // 的合法特例，交给 parser 判定）；八进制上限是 037777777777，
+                        // 按位取 32 位补码（`037777777777` 是 int 的 -1）。
+                        if is_octal {
+                            if v as u64 > u32::MAX as u64 {
+                                return Err(format!(
+                                    "Parse error at line {line}: integer number too large"
+                                ));
+                            }
+                            Tok::Int((v as u32) as i32 as i64)
+                        } else {
+                            if v > i32::MAX as i64 + 1 {
+                                return Err(format!(
+                                    "Parse error at line {line}: integer number too large"
+                                ));
+                            }
+                            Tok::Int(v)
                         }
-                        Tok::Int(v)
                     }
                 }
             };
-            out.push(Token {
+            push_tok(&mut out, &mut cols, &mut ws_before, tok_start, &line_starts, Token {
+                ws_before: false,
                 tok,
                 line: start_line,
             });
@@ -474,70 +583,91 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, String> {
                 i += 1;
             }
             let name: String = chars[start..i].iter().collect();
-            out.push(Token {
+            push_tok(&mut out, &mut cols, &mut ws_before, tok_start, &line_starts, Token {
+                ws_before: false,
                 tok: Tok::Ident(name),
                 line,
             });
             continue;
         }
-        // 运算符 / 标点
-        let four: String = chars[i..(i + 4).min(chars.len())].iter().collect();
-        match four.as_str() {
-            ">>>=" => {
-                out.push(Token {
+        // 运算符 / 标点。直接比较字符切片，不为每个符号临时拼 String。
+        if starts_with_chars(&chars, i, &['>', '>', '>', '=']) {
+            push_tok(
+                &mut out,
+                &mut cols,
+                &mut ws_before,
+                tok_start,
+                &line_starts,
+                Token {
+                    ws_before: false,
                     tok: Tok::P(P::ShrUAssign),
                     line,
-                });
-                i += 4;
-                continue;
-            }
-            _ => {}
+                },
+            );
+            i += 4;
+            continue;
         }
-        let three: String = chars[i..(i + 3).min(chars.len())].iter().collect();
-        let punct3 = match three.as_str() {
-            ">>>" => Some((P::ShrU, 3)),
-            "<<=" => Some((P::ShlAssign, 3)),
-            ">>=" => Some((P::ShrAssign, 3)),
-            "..." => Some((P::Ellipsis, 3)),
+        let c1 = chars.get(i + 1).copied();
+        let c2 = chars.get(i + 2).copied();
+        let punct3 = match (c, c1, c2) {
+            ('>', Some('>'), Some('>')) => Some((P::ShrU, 3)),
+            ('<', Some('<'), Some('=')) => Some((P::ShlAssign, 3)),
+            ('>', Some('>'), Some('=')) => Some((P::ShrAssign, 3)),
+            ('.', Some('.'), Some('.')) => Some((P::Ellipsis, 3)),
             _ => None,
         };
         if let Some((p, n)) = punct3 {
-            out.push(Token {
-                tok: Tok::P(p),
-                line,
-            });
+            push_tok(
+                &mut out,
+                &mut cols,
+                &mut ws_before,
+                tok_start,
+                &line_starts,
+                Token {
+                    ws_before: false,
+                    tok: Tok::P(p),
+                    line,
+                },
+            );
             i += n;
             continue;
         }
-        let two: String = chars[i..(i + 2).min(chars.len())].iter().collect();
-        let punct = match two.as_str() {
-            "++" => Some((P::Inc, 2)),
-            "--" => Some((P::Dec, 2)),
-            "+=" => Some((P::PlusAssign, 2)),
-            "-=" => Some((P::MinusAssign, 2)),
-            "*=" => Some((P::StarAssign, 2)),
-            "/=" => Some((P::SlashAssign, 2)),
-            "%=" => Some((P::PercentAssign, 2)),
-            "&=" => Some((P::AmpAssign, 2)),
-            "|=" => Some((P::PipeAssign, 2)),
-            "^=" => Some((P::CaretAssign, 2)),
-            "==" => Some((P::EqEq, 2)),
-            "!=" => Some((P::NotEq, 2)),
-            "<=" => Some((P::LtEq, 2)),
-            ">=" => Some((P::GtEq, 2)),
-            "&&" => Some((P::AndAnd, 2)),
-            "||" => Some((P::OrOr, 2)),
-            "<<" => Some((P::Shl, 2)),
-            ">>" => Some((P::Shr, 2)),
-            "->" => Some((P::Arrow, 2)),
-            "::" => Some((P::ColonColon, 2)),
+        let punct = match (c, c1) {
+            ('+', Some('+')) => Some((P::Inc, 2)),
+            ('-', Some('-')) => Some((P::Dec, 2)),
+            ('+', Some('=')) => Some((P::PlusAssign, 2)),
+            ('-', Some('=')) => Some((P::MinusAssign, 2)),
+            ('*', Some('=')) => Some((P::StarAssign, 2)),
+            ('/', Some('=')) => Some((P::SlashAssign, 2)),
+            ('%', Some('=')) => Some((P::PercentAssign, 2)),
+            ('&', Some('=')) => Some((P::AmpAssign, 2)),
+            ('|', Some('=')) => Some((P::PipeAssign, 2)),
+            ('^', Some('=')) => Some((P::CaretAssign, 2)),
+            ('=', Some('=')) => Some((P::EqEq, 2)),
+            ('!', Some('=')) => Some((P::NotEq, 2)),
+            ('<', Some('=')) => Some((P::LtEq, 2)),
+            ('>', Some('=')) => Some((P::GtEq, 2)),
+            ('&', Some('&')) => Some((P::AndAnd, 2)),
+            ('|', Some('|')) => Some((P::OrOr, 2)),
+            ('<', Some('<')) => Some((P::Shl, 2)),
+            ('>', Some('>')) => Some((P::Shr, 2)),
+            ('-', Some('>')) => Some((P::Arrow, 2)),
+            (':', Some(':')) => Some((P::ColonColon, 2)),
             _ => None,
         };
         if let Some((p, n)) = punct {
-            out.push(Token {
-                tok: Tok::P(p),
-                line,
-            });
+            push_tok(
+                &mut out,
+                &mut cols,
+                &mut ws_before,
+                tok_start,
+                &line_starts,
+                Token {
+                    ws_before: false,
+                    tok: Tok::P(p),
+                    line,
+                },
+            );
             i += n;
             continue;
         }
@@ -569,18 +699,20 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, String> {
             '@' => P::At,
             _ => return Err(format!("Parse error at line {line}: Illegal character '{c}'")),
         };
-        out.push(Token {
+        push_tok(&mut out, &mut cols, &mut ws_before, tok_start, &line_starts, Token {
+            ws_before: false,
             tok: Tok::P(p),
             line,
         });
         i += 1;
     }
 
-    out.push(Token {
+    push_tok(&mut out, &mut cols, &mut ws_before, tok_start, &line_starts, Token {
+        ws_before: false,
         tok: Tok::Eof,
         line,
     });
-    Ok(out)
+    Ok((out, cols))
 }
 
 /// 去掉文本块的公共缩进与行尾空白（Java 文本块规则）。
@@ -655,9 +787,10 @@ fn unescape_text_block(raw: &str) -> Result<String, String> {
                 out.push('\u{c}');
                 i += 1;
             }
-            '0' => {
-                out.push('\0');
-                i += 1;
+            '0'..='7' => {
+                let (v, last) = read_octal_escape(&chars, i, 0)?;
+                out.push(v as char);
+                i = last + 1;
             }
             's' => {
                 out.push(' ');
@@ -686,28 +819,95 @@ fn unescape_text_block(raw: &str) -> Result<String, String> {
                 }
             }
             'u' => {
-                let mut hex = String::new();
-                for _ in 0..4 {
-                    i += 1;
-                    if i < chars.len() {
-                        hex.push(chars[i]);
-                    }
-                }
-                i += 1;
-                match u32::from_str_radix(&hex, 16)
-                    .ok()
-                    .and_then(char::from_u32)
-                {
-                    Some(uc) => out.push(uc),
-                    None => return Err("Illegal unicode escape in text block".to_string()),
-                }
+                let (unit, last) = read_unicode_escape(&chars, i, 0)?;
+                i = push_code_unit(&mut out, &chars, unit, last) + 1;
             }
             other => {
-                out.push('\\');
-                out.push(other);
-                i += 1;
+                return Err(format!("Illegal escape character in text block: \\{other}"))
             }
         }
     }
     Ok(out)
+}
+
+/// 读取八进制转义（`\0`–`\377`），`i` 指向第一位数字，返回字节值和最后一位数字的位置。
+/// 与 Java 一致：最多 3 位；首位是 4–7 时超过 `\377`，最多 2 位。
+fn read_octal_escape(chars: &[char], i: usize, line: usize) -> Result<(u8, usize), String> {
+    let digit = |k: usize| chars.get(k).and_then(|c| c.to_digit(8));
+    let first = digit(i)
+        .ok_or_else(|| format!("Parse error at line {line}: Illegal escape character"))?;
+    let max_len = if first < 4 { 3 } else { 2 };
+    let mut v = first;
+    let mut used = 1;
+    while used < max_len {
+        match digit(i + used) {
+            Some(d) => {
+                v = v * 8 + d;
+                used += 1;
+            }
+            None => break,
+        }
+    }
+    Ok((v as u8, i + used - 1))
+}
+
+/// 读取 `\uXXXX`，`i` 指向字母 `u`。返回码元和最后一个十六进制位的位置。
+fn read_unicode_escape(chars: &[char], mut i: usize, line: usize) -> Result<(u16, usize), String> {
+    let mut hex = String::new();
+    for _ in 0..4 {
+        i += 1;
+        match chars.get(i) {
+            Some(c) if c.is_ascii_hexdigit() => hex.push(*c),
+            _ => return Err(format!("Parse error at line {line}: Illegal unicode escape")),
+        }
+    }
+    Ok((u16::from_str_radix(&hex, 16).unwrap_or(0), i))
+}
+
+/// 把一个 UTF-16 码元写入字符串，`i` 指向该码元最后一个十六进制位。
+/// Java 字符串按 UTF-16 存，`\uD83D\uDE00` 是一对代理项；Rust 的 String 只能存完整字符，
+/// 所以高位代理后紧跟 `\u` 形式的低位代理时合并成一个字符。孤立代理项无法表示，
+/// 按 Java 编码器的做法替换成 U+FFFD。返回消费后的位置。
+fn push_code_unit(out: &mut String, chars: &[char], unit: u16, i: usize) -> usize {
+    if (0xD800..0xDC00).contains(&unit) {
+        if chars.get(i + 1) == Some(&'\\') && chars.get(i + 2) == Some(&'u') {
+            if let Ok((low, last)) = read_unicode_escape(chars, i + 2, 0) {
+                if (0xDC00..0xE000).contains(&low) {
+                    let cp = 0x10000 + (((unit - 0xD800) as u32) << 10) + (low - 0xDC00) as u32;
+                    if let Some(c) = char::from_u32(cp) {
+                        out.push(c);
+                        return last;
+                    }
+                }
+            }
+        }
+        out.push('\u{FFFD}');
+        return i;
+    }
+    match char::from_u32(unit as u32) {
+        Some(c) => out.push(c),
+        None => out.push('\u{FFFD}'),
+    }
+    i
+}
+
+/// Java 语义：非零浮点字面量溢出成无穷大是编译错误，而不是静默得到 `inf`。
+fn check_f64(v: f64, text: &str, line: usize) -> Result<f64, String> {
+    if v.is_infinite() {
+        Err(format!(
+            "Parse error at line {line}: floating-point number too large: {text}"
+        ))
+    } else {
+        Ok(v)
+    }
+}
+
+fn check_f32(v: f32, text: &str, line: usize) -> Result<f32, String> {
+    if v.is_infinite() {
+        Err(format!(
+            "Parse error at line {line}: floating-point number too large: {text}"
+        ))
+    } else {
+        Ok(v)
+    }
 }

@@ -11,10 +11,21 @@ use jni::JNIEnv;
 use crate::ast::*;
 use crate::java;
 
+/// 给类型检查错误补上所在位置。AST 节点不带行号，只能给出顶层语句序号和
+/// 所在的类 / 方法名；内层标签先加，外层后加，读起来是从具体到宽泛。
+fn locate(err: String, where_: String) -> String {
+    format!("{err} (in {where_})")
+}
+
 /// 在脚本执行前做统一检查，发现错误直接阻断。
-pub fn check(env: &mut JNIEnv, stmts: &[Stmt]) -> Result<(), String> {
-    let mut ctx = Ctx::new(env, stmts);
-    ctx.run(stmts)
+pub fn check(
+    env: &mut JNIEnv,
+    stmts: &[Stmt],
+    lines: &[usize],
+    block_lines: &HashMap<usize, Vec<usize>>,
+) -> Result<(), String> {
+    let mut ctx = Ctx::new(env, stmts, block_lines);
+    ctx.run(stmts, lines)
 }
 
 /// 把类定义（含嵌套类型）注册进类表，嵌套类型用 `Outer$Inner` 作为限定名。
@@ -59,6 +70,8 @@ struct VarInfo {
 
 struct Ctx<'a, 'local> {
     env: &'a mut JNIEnv<'local>,
+    /// `{ ... }` 语句列表地址 → 各语句起始行，由解析器给出。
+    block_lines: &'a HashMap<usize, Vec<usize>>,
     classes: HashMap<String, ClassDef>,
     funcs: HashMap<String, Vec<FuncDef>>,
     imports: HashMap<String, String>,
@@ -80,6 +93,11 @@ struct Ctx<'a, 'local> {
     /// 每次方法调用都会走「这个名字是不是类」的判断，而 `is_class` 走 Kotlin 反射
     /// 逐包探测，同一个名字在一次检查里要问很多遍，必须缓存。
     class_exists: HashMap<String, bool>,
+    /// `is_known_class` 的结果缓存（含否定结果），键是脚本里写的原始名字。
+    ///
+    /// `class_exists` 缓存的是展开后的全名，`is_known_class("Foo")` 每次仍要遍历
+    /// 通配导入并拼候选名；同一个简单名在调用点反复出现，这里按原名再缓存一层。
+    known_class_cache: HashMap<String, bool>,
     /// `java::generic_method` 的结果缓存，键是（owner、方法名、实参类型编码）。
     ///
     /// `genericMethod` 每次都会遍历整个类层级的反射方法表，而脚本里同一种调用
@@ -96,7 +114,11 @@ struct Ctx<'a, 'local> {
 }
 
 impl<'a, 'local> Ctx<'a, 'local> {
-    fn new(env: &'a mut JNIEnv<'local>, stmts: &[Stmt]) -> Self {
+    fn new(
+        env: &'a mut JNIEnv<'local>,
+        stmts: &[Stmt],
+        block_lines: &'a HashMap<usize, Vec<usize>>,
+    ) -> Self {
         let mut classes = HashMap::new();
         let mut funcs: HashMap<String, Vec<FuncDef>> = HashMap::new();
         let mut imports = HashMap::new();
@@ -118,8 +140,8 @@ impl<'a, 'local> Ctx<'a, 'local> {
                                 .all(|(a, b)| a.ty.raw == b.ty.raw && a.ty.dims == b.ty.dims)
                     });
                     match same {
-                        Some(i) => list[i] = f.clone(),
-                        None => list.push(f.clone()),
+                        Some(i) => list[i] = FuncDef::clone(f),
+                        None => list.push(FuncDef::clone(f)),
                     }
                 }
                 Stmt::Import { name, is_static } => {
@@ -143,6 +165,7 @@ impl<'a, 'local> Ctx<'a, 'local> {
         }
         Ctx {
             env,
+            block_lines,
             classes,
             funcs,
             imports,
@@ -154,6 +177,7 @@ impl<'a, 'local> Ctx<'a, 'local> {
             this_stack: Vec::new(),
             java_cache: HashMap::new(),
             class_exists: HashMap::new(),
+            known_class_cache: HashMap::new(),
             generic_methods: HashMap::new(),
             generic_ctors: HashMap::new(),
             generic_fields: HashMap::new(),
@@ -162,7 +186,7 @@ impl<'a, 'local> Ctx<'a, 'local> {
         }
     }
 
-    fn run(&mut self, stmts: &[Stmt]) -> Result<(), String> {
+    fn run(&mut self, stmts: &[Stmt], lines: &[usize]) -> Result<(), String> {
         for s in stmts {
             match s {
                 Stmt::Class(d) => self.check_class(d)?,
@@ -170,10 +194,15 @@ impl<'a, 'local> Ctx<'a, 'local> {
                 _ => {}
             }
         }
-        for s in stmts {
+        for (i, s) in stmts.iter().enumerate() {
             match s {
                 Stmt::Class(_) | Stmt::Func(_) | Stmt::Import { .. } => {}
-                _ => self.check_stmt(s)?,
+                _ => {
+                    let line = lines.get(i).map_or(String::new(), |l| format!(" (at line {l})"));
+                    self.check_stmt(s).map_err(|e| {
+                        locate(e, format!("top-level statement {}{}", i + 1, line))
+                    })?
+                }
             }
         }
         Ok(())
@@ -274,6 +303,15 @@ impl<'a, 'local> Ctx<'a, 'local> {
     }
 
     fn is_known_class(&mut self, name: &str) -> bool {
+        if let Some(v) = self.known_class_cache.get(name) {
+            return *v;
+        }
+        let known = self.is_known_class_uncached(name);
+        self.known_class_cache.insert(name.to_string(), known);
+        known
+    }
+
+    fn is_known_class_uncached(&mut self, name: &str) -> bool {
         if self.classes.contains_key(simple_name(name)) {
             return true;
         }
@@ -983,6 +1021,11 @@ impl<'a, 'local> Ctx<'a, 'local> {
     // ------------------------------------------------------------ 声明
 
     fn check_class(&mut self, def: &ClassDef) -> Result<(), String> {
+        self.check_class_inner(def)
+            .map_err(|e| locate(e, format!("class {}", def.name)))
+    }
+
+    fn check_class_inner(&mut self, def: &ClassDef) -> Result<(), String> {
         self.type_scopes.push(def.type_params.clone());
         self.check_type_params(&def.type_params)?;
         if let Some(s) = &def.super_type {
@@ -1028,6 +1071,21 @@ impl<'a, 'local> Ctx<'a, 'local> {
         m: &MethodDef,
         is_ctor: bool,
     ) -> Result<(), String> {
+        let what = if is_ctor {
+            format!("constructor of {}", def.name)
+        } else {
+            format!("method {}.{}", def.name, m.name)
+        };
+        self.check_method_inner(def, m, is_ctor)
+            .map_err(|e| locate(e, what))
+    }
+
+    fn check_method_inner(
+        &mut self,
+        def: &ClassDef,
+        m: &MethodDef,
+        is_ctor: bool,
+    ) -> Result<(), String> {
         self.type_scopes.push(m.type_params.clone());
         self.check_type_params(&m.type_params)?;
         let this_ty = class_self_type(def);
@@ -1035,7 +1093,7 @@ impl<'a, 'local> Ctx<'a, 'local> {
         self.scopes.push(HashMap::new());
         for p in &m.params {
             self.check_type_ref(&p.ty)?;
-            self.declare_var(&p.name, p.ty.clone());
+            self.declare_var(&p.name, (*p.ty).clone());
         }
         let ret = if is_ctor { Some(this_ty) } else { m.ret.clone() };
         if let Some(r) = &ret {
@@ -1053,12 +1111,17 @@ impl<'a, 'local> Ctx<'a, 'local> {
     }
 
     fn check_func(&mut self, f: &FuncDef) -> Result<(), String> {
+        self.check_func_inner(f)
+            .map_err(|e| locate(e, format!("function {}", f.name)))
+    }
+
+    fn check_func_inner(&mut self, f: &FuncDef) -> Result<(), String> {
         self.type_scopes.push(f.type_params.clone());
         self.check_type_params(&f.type_params)?;
         self.scopes.push(HashMap::new());
         for p in &f.params {
             self.check_type_ref(&p.ty)?;
-            self.declare_var(&p.name, p.ty.clone());
+            self.declare_var(&p.name, (*p.ty).clone());
         }
         if let Some(r) = &f.ret {
             self.check_type_ref(r)?;
@@ -1076,9 +1139,17 @@ impl<'a, 'local> Ctx<'a, 'local> {
     fn check_block(&mut self, stmts: &[Stmt]) -> Result<(), String> {
         self.scopes.push(HashMap::new());
         let mut result = Ok(());
-        for s in stmts {
+        // 体内语句的行号表按语句列表地址关联（与运行期 `exec_list` 用的是同一张表）。
+        let body_lines = self.block_lines.get(&(stmts.as_ptr() as usize));
+        for (i, s) in stmts.iter().enumerate() {
             if let Err(e) = self.check_stmt(s) {
-                result = Err(e);
+                // 嵌套块里的语句已经定位过就不再叠加外层语句的行号。
+                result = Err(match body_lines.and_then(|l| l.get(i)) {
+                    Some(l) if !e.contains("(at line ") => {
+                        locate(e, format!("statement at line {l}"))
+                    }
+                    _ => e,
+                });
                 break;
             }
         }
@@ -1174,8 +1245,12 @@ impl<'a, 'local> Ctx<'a, 'local> {
                 }
                 self.scopes.pop();
                 result?;
-                // 循环体可能一次都不执行。
-                self.restore_assignments(&snap);
+                // 循环体可能一次都不执行，赋值状态要回滚。
+                // 例外：`while (true)` 没有 break 时循环体一定执行到，javac 对循环内
+                // 赋值的变量在循环后按已初始化处理，不回滚（否则合法脚本会被整段拒绝）。
+                if !matches!(cond, Expr::Bool(true)) {
+                    self.restore_assignments(&snap);
+                }
                 Ok(())
             }
             Stmt::DoWhile { body, cond } => {
@@ -1199,6 +1274,7 @@ impl<'a, 'local> Ctx<'a, 'local> {
                 }
                 // init 一定会执行，之后的状态作为循环后的状态。
                 let after_init = self.snapshot_assignments();
+                let always = cond.is_none();
                 if let Some(c) = cond {
                     self.infer(c)?;
                 }
@@ -1208,7 +1284,10 @@ impl<'a, 'local> Ctx<'a, 'local> {
                 let r = self.check_stmt(body);
                 self.scopes.pop();
                 r?;
-                self.restore_assignments(&after_init);
+                // `for (;;)` 与 `while (true)` 同理，循环体一定执行，不回滚。
+                if !always {
+                    self.restore_assignments(&after_init);
+                }
                 Ok(())
             }
             Stmt::ForEach {
@@ -2049,7 +2128,7 @@ impl<'a, 'local> Ctx<'a, 'local> {
         arg_tys: &[Ty],
         explicit: Option<&[TypeRef]>,
     ) -> Result<Ty, String> {
-        let params: Vec<TypeRef> = f.params.iter().map(|p| p.ty.clone()).collect();
+        let params: Vec<TypeRef> = f.params.iter().map(|p| (*p.ty).clone()).collect();
         let tmap = self.method_tmap(&f.type_params, &params, arg_tys, explicit, &f.name)?;
         for (i, p) in params.iter().enumerate() {
             if let Some(a) = arg_tys.get(i) {
@@ -2104,6 +2183,13 @@ impl<'a, 'local> Ctx<'a, 'local> {
         if let Some(def) = self.classes.get(simple_name(&owner)).cloned() {
             if let Some(m) = self.find_script_method(&def, name, &arg_tys, is_static) {
                 let class_map = class_arg_map(&def, &recv_args);
+                // 方法自己声明的类型参数会遮蔽同名的类类型参数，替换时要跳过：
+                // 否则形参里的方法级 T 被换成类实参，后面的方法推断就找不到它了。
+                let declared: Vec<&str> = m.type_params.iter().map(|p| p.name.as_str()).collect();
+                let class_map: HashMap<String, TypeArg> = class_map
+                    .into_iter()
+                    .filter(|(k, _)| !declared.contains(&k.as_str()))
+                    .collect();
                 let params: Vec<TypeRef> = m
                     .params
                     .iter()

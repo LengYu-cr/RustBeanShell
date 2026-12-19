@@ -40,6 +40,13 @@ internal object NativeBsh {
         get() = loadError == null
 
     /**
+     * 是否在每次 eval 结束后写一条 `[timing]` 日志到 logcat（error 级别）。
+     * 默认关闭；排查加载耗时问题时由宿主打开。
+     */
+    @JvmField
+    var timingLog: Boolean = false
+
+    /**
      * 会话闸门：解释器状态（作用域栈、类表、全局变量）只允许一个线程进入。
      *
      * 脚本 lambda 被 Java 回调时可能落在任意线程（UI 事件通常是主线程），

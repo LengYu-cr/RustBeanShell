@@ -169,6 +169,7 @@ internal object JavaBridge {
     private const val TAG_OTHER = 10
     private const val TAG_BYTE = 11
     private const val TAG_SHORT = 12
+    private const val TAG_LAMBDA = 13
 
     @JvmStatic
     fun newInstance(className: String, args: Array<Any?>): Any {
@@ -363,7 +364,9 @@ internal object JavaBridge {
      * Rust 只做一次静态调用。
      */
     @JvmStatic
-    fun typeTag(value: Any?): Int {
+    fun typeTag(value: Any?): Int = tagOf(value)
+
+    private fun tagOf(value: Any?): Int {
         if (value == null) return TAG_NULL
         if (value.javaClass.isArray) return TAG_ARRAY
         return when (value) {
@@ -377,9 +380,38 @@ internal object JavaBridge {
             is Boolean -> TAG_BOOLEAN
             is Char -> TAG_CHAR
             is ScriptHandle -> TAG_SCRIPT
+            // lambda / 方法引用标记对象回到脚本时要还原成原闭包，不能当普通 Java 对象
+            is LambdaHandle -> TAG_LAMBDA
             else -> TAG_OTHER
         }
     }
+
+    /** 每个线程一个，Rust 取走 tag 和 value 之后内容即失效。 */
+    private val retHolder = ThreadLocal<RetHolder>()
+
+    /** 把返回值连同分类标签交给 Rust，省掉 Rust 再调一次 `typeTag` 的 JNI 往返。 */
+    private fun ret(value: Any?): RetHolder {
+        val h = retHolder.get() ?: RetHolder().also { retHolder.set(it) }
+        h.tag = tagOf(value)
+        h.value = value
+        return h
+    }
+
+    @JvmStatic
+    fun invokeRet(target: Any, name: String, args: Array<Any?>): RetHolder = ret(invoke(target, name, args))
+
+    @JvmStatic
+    fun callStaticRet(className: String, name: String, args: Array<Any?>): RetHolder =
+        ret(callStatic(className, name, args))
+
+    @JvmStatic
+    fun newInstanceRet(className: String, args: Array<Any?>): RetHolder = ret(newInstance(className, args))
+
+    @JvmStatic
+    fun getFieldRet(target: Any, name: String): RetHolder = ret(getField(target, name))
+
+    @JvmStatic
+    fun getStaticFieldRet(className: String, name: String): RetHolder = ret(getStaticField(className, name))
 
     @JvmStatic
     fun isInstance(value: Any?, className: String): Boolean {
@@ -1126,8 +1158,10 @@ internal object JavaBridge {
     }
 
     private fun scoreArgType(param: Class<*>, arg: String): Int {
-        if (arg.isEmpty()) return 0
-        val a = resolveType(arg) ?: return 0
+        // 实参类型未知或为 null：null 配给不了基本类型形参，排在引用形参之后。
+        // 不直接排除，没有别的候选时仍交给后续的赋值检查报错。
+        if (arg.isEmpty()) return if (param.isPrimitive) -1 else 0
+        val a = resolveType(arg) ?: return if (param.isPrimitive) -1 else 0
         if (param == a) return 6
         val p = box(param)
         if (p.isAssignableFrom(box(a))) return 4
@@ -1151,9 +1185,7 @@ internal object JavaBridge {
             if (hold != 0) NativeBsh.reacquireGate(hold)
             if (c.hasArrayParam) syncArraysBack(c.types, args, real)
         }
-    }
-
-    /** 会让调用线程挂起的 Java 方法；其余方法执行期间一直握着会话闸门。 */
+    }    /** 会让调用线程挂起的 Java 方法；其余方法执行期间一直握着会话闸门。 */
     private val BLOCKING_METHODS = setOf(
         "java.lang.Thread.sleep",
         "java.lang.Thread.join",
@@ -1835,4 +1867,10 @@ internal object JavaBridge {
         repeat(dims) { cls = java.lang.reflect.Array.newInstance(cls, 0).javaClass }
         return cls
     }
+}
+
+/** `JavaBridge` 的返回值容器：Rust 直接读这两个字段，不必再调 `typeTag`。 */
+class RetHolder {
+    @JvmField var tag: Int = 0
+    @JvmField var value: Any? = null
 }

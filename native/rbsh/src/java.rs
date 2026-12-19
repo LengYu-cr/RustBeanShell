@@ -5,20 +5,95 @@
 //! 避免在这里解析 Java 方法签名。
 
 use jni::objects::{
-    GlobalRef, JBooleanArray, JByteArray, JCharArray, JDoubleArray, JFloatArray, JIntArray,
-    JLongArray, JMethodID, JObject, JObjectArray, JShortArray, JStaticMethodID, JString, JValue,
-    JValueOwned,
+    GlobalRef, JBooleanArray, JByteArray, JCharArray, JClass, JDoubleArray, JFloatArray, JIntArray,
+    JLongArray, JMethodID, JObject, JObjectArray, JShortArray, JStaticMethodID, JString,
+    JValue,
+    JValueOwned, JFieldID,
 };
 use jni::signature::{Primitive, ReturnType};
 use jni::sys::jvalue;
 use jni::JNIEnv;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::ops::{Deref, DerefMut};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::interp::{infer_elem, ArrayVal, Value};
+
+/// 解释器 `Value::Obj` 持有的 Java 对象全局引用；克隆共享同一个 JNI 全局引用。
+///
+/// lambda 代理额外带一个 `ProxyHook`：闭包捕获的作用域帧里正好抓着这个代理，
+/// 「会话 lambda 表 → 闭包 → 帧 → 全局引用」成了跨 JNI 的引用环，Java GC 看不到 Rust 侧，
+/// 永远回收不了。所以改为 Rust 引用计数：最后一个指向代理的 `Value` 释放时，把闭包从
+/// 会话 lambda 表里删掉，帧和全局引用随之释放。代理一旦以任何形式交给 Java（见
+/// [`pin_proxy`]）就永久保留到会话结束。
+#[derive(Clone)]
+pub struct ObjRef {
+    inner: GlobalRef,
+    hook: Option<Arc<ProxyHook>>,
+}
+
+struct ProxyHook {
+    id: usize,
+}
+
+impl Drop for ProxyHook {
+    fn drop(&mut self) {
+        crate::interp::proxy_handle_dropped(self.id);
+    }
+}
+
+impl From<GlobalRef> for ObjRef {
+    fn from(inner: GlobalRef) -> Self {
+        ObjRef { inner, hook: None }
+    }
+}
+
+impl Deref for ObjRef {
+    type Target = GlobalRef;
+    fn deref(&self) -> &GlobalRef {
+        &self.inner
+    }
+}
+
+impl DerefMut for ObjRef {
+    fn deref_mut(&mut self) -> &mut GlobalRef {
+        &mut self.inner
+    }
+}
+
+impl ObjRef {
+    /// 给 lambda 代理挂上释放钩子，之后所有克隆共享同一个钩子。
+    pub fn with_proxy_hook(mut self, id: usize) -> ObjRef {
+        self.hook = Some(Arc::new(ProxyHook { id }));
+        self
+    }
+
+    /// 这是脚本 lambda 的代理时返回其 lambda id。
+    pub fn proxy_id(&self) -> Option<usize> {
+        self.hook.as_ref().map(|h| h.id)
+    }
+
+    /// 帧里共有 `in_frame` 个 `Value` 指向这个代理时，帧外是否还有持有者。
+    pub fn proxy_held_outside(&self, in_frame: usize) -> bool {
+        self.hook
+            .as_ref()
+            .is_some_and(|h| Arc::strong_count(h) > in_frame)
+    }
+}
+
+/// `v` 若是脚本 lambda 的代理，标记为「已逃逸」：之后即使 Rust 侧不再持有它，闭包也保留到
+/// 会话结束。任何把值交给 Java 的路径（实参、字段 / 数组元素写入、注册表、回传宿主）
+/// 都必须先调用它，宁可多留也不少留。
+pub fn pin_proxy(v: &Value) {
+    if let Value::Obj(g) = v {
+        if let Some(id) = g.proxy_id() {
+            crate::interp::pin_lambda(id);
+        }
+    }
+}
 
 thread_local! {
     /// 当前线程正在执行的会话句柄，用于给 Java 侧创建 lambda 标记对象。
@@ -40,6 +115,9 @@ unsafe impl Send for SharedValue {}
 struct SessionRegistry {
     /// 方法引用（`String::toUpperCase` 等），负 id 表示第几条。
     method_refs: Vec<(SharedValue, String)>,
+    /// 方法引用的去重索引：(目标身份, 方法名) → id。同一个引用反复求值
+    /// （REPL 重跑、循环里取 `obj::method`）时复用同一条，表不再只增不减。
+    method_ref_index: HashMap<(usize, String), i64>,
     /// 脚本实例对象存入 Java 容器时的注册表，键为实例指针。
     objects: HashMap<i64, SharedValue>,
 }
@@ -147,15 +225,45 @@ fn clear_session_subclasses(session: i64) {
 }
 
 /// 注册一个方法引用，返回其负 id（`-1` 表示第 0 条）。
+///
+/// 目标是脚本实例或 Java 对象时按对象身份 + 方法名去重；其它目标（如类引用）
+/// 没有稳定身份，每次都新建。
 pub fn register_method_ref(target: Value, name: String) -> i64 {
+    // 注册表按裸指针记身份并长期持有该值，代理进表后按逃逸处理。
+    pin_proxy(&target);
+    let ident = match &target {
+        Value::ScriptObj(r) => Some(Rc::as_ptr(r) as *const u8 as usize),
+        Value::Obj(g) => Some(g.as_raw() as usize),
+        _ => None,
+    };
     with_registry(|r| {
+        if let Some(ident) = ident {
+            let key = (ident, name.clone());
+            if let Some(id) = r.method_ref_index.get(&key) {
+                return *id;
+            }
+            let id = -(r.method_refs.len() as i64) - 1;
+            r.method_refs.push((SharedValue(target), name));
+            r.method_ref_index.insert(key, id);
+            return id;
+        }
+        let id = -(r.method_refs.len() as i64) - 1;
         r.method_refs.push((SharedValue(target), name));
-        -(r.method_refs.len() as i64)
+        id
     })
 }
 
 /// 按负 id 取回方法引用。
 pub fn method_ref_by_id(id: i64) -> Option<(Value, String)> {
+    method_ref_inner(id)
+}
+
+/// lambda 标记对象回到脚本时，把负 id 还原成方法引用值。
+pub fn method_ref_value_by_id(id: i64) -> Option<Value> {
+    method_ref_inner(id).map(|(target, name)| Value::MethodRef(Box::new(target), name))
+}
+
+fn method_ref_inner(id: i64) -> Option<(Value, String)> {
     if id >= 0 {
         return None;
     }
@@ -197,10 +305,17 @@ pub fn clear_throwable() {
 }
 
 /// 把脚本 `throw` 的对象保留为最近一次错误的异常实体。
+/// 抛的不是对象（字符串、数字等）时必须清掉之前残留的实体：那可能是某次被吞掉的
+/// Java 调用错误留下的，不清的话外层 catch 会把它绑到变量上，而不是脚本抛出的值。
 pub fn keep_throwable(v: &Value) {
-    if let Value::Obj(g) = v {
-        LAST_THROWABLE.with(|c| *c.borrow_mut() = Some(g.clone()));
-    }
+    // 异常实体会经 JNI 抛给 Java，代理一旦走到这里就按逃逸处理。
+    pin_proxy(v);
+    LAST_THROWABLE.with(|c| {
+        *c.borrow_mut() = match v {
+            Value::Obj(g) => Some(GlobalRef::clone(g)),
+            _ => None,
+        };
+    });
 }
 
 /// 放回一个之前取出的异常对象（资源关闭时恢复 body 的异常）。
@@ -275,6 +390,12 @@ const SIG_MAKE_SUBCLASS: &str =
     "(JLjava/lang/String;Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;J[Ljava/lang/Object;)Ljava/lang/Object;";
 const SIG_IS_FINAL: &str = "(Ljava/lang/String;)Z";
 const SIG_TYPE_TAG: &str = "(Ljava/lang/Object;)I";
+/// 返回 `RetHolder` 的几个 bridge 方法，签名与各自不带 `Ret` 的版本相同。
+const SIG_INVOKE_RET: &str = "(Ljava/lang/Object;Ljava/lang/String;[Ljava/lang/Object;)Lme/lengyu/rbsh/engine/RetHolder;";
+const SIG_STATIC_RET: &str = "(Ljava/lang/String;Ljava/lang/String;[Ljava/lang/Object;)Lme/lengyu/rbsh/engine/RetHolder;";
+const SIG_NEW_RET: &str = "(Ljava/lang/String;[Ljava/lang/Object;)Lme/lengyu/rbsh/engine/RetHolder;";
+const SIG_FIELD_RET: &str = "(Ljava/lang/Object;Ljava/lang/String;)Lme/lengyu/rbsh/engine/RetHolder;";
+const SIG_STATIC_FIELD_RET: &str = "(Ljava/lang/String;Ljava/lang/String;)Lme/lengyu/rbsh/engine/RetHolder;";
 const SIG_CLASS_META: &str = "(Ljava/lang/String;)[Ljava/lang/String;";
 const SIG_METHOD_META: &str = "(Ljava/lang/String;Ljava/lang/String;)[Ljava/lang/String;";
 
@@ -317,17 +438,44 @@ fn get_string(env: &mut JNIEnv, s: &JString) -> Result<String, String> {
     Ok(out)
 }
 
+/// 桥接上下文，即错误消息的前缀。
+///
+/// 只在出错时才拼成完整句子：成功路径上只借用各个片段，不再每次调用都
+/// `format!` 出一个马上就丢弃的 String。
+#[derive(Clone, Copy)]
+enum Ctx<'a> {
+    Text(&'a str),
+    Pair(&'static str, &'a str),
+    Quad(&'static str, &'a str, &'static str, &'a str),
+}
+
+impl<'a> From<&'a str> for Ctx<'a> {
+    fn from(s: &'a str) -> Self {
+        Ctx::Text(s)
+    }
+}
+
+impl std::fmt::Display for Ctx<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Ctx::Text(s) => f.write_str(s),
+            Ctx::Pair(a, b) => write!(f, "{a}{b}"),
+            Ctx::Quad(a, b, c, d) => write!(f, "{a}{b}{c}{d}"),
+        }
+    }
+}
+
 /// 取出挂起的 Java 异常并清空，返回其描述（同时保留异常对象）。
-fn take_exception(env: &mut JNIEnv, ctx: &str) -> Option<String> {
-    take_exception_impl(env, ctx, true)
+fn take_exception<'a>(env: &mut JNIEnv, ctx: impl Into<Ctx<'a>>) -> Option<String> {
+    take_exception_impl(env, ctx.into(), true)
 }
 
 /// 取出挂起的 Java 异常但丢弃对象（内部探测用，避免污染 catch 绑定）。
-fn take_exception_quiet(env: &mut JNIEnv, ctx: &str) -> Option<String> {
-    take_exception_impl(env, ctx, false)
+fn take_exception_quiet<'a>(env: &mut JNIEnv, ctx: impl Into<Ctx<'a>>) -> Option<String> {
+    take_exception_impl(env, ctx.into(), false)
 }
 
-fn take_exception_impl(env: &mut JNIEnv, ctx: &str, keep: bool) -> Option<String> {
+fn take_exception_impl(env: &mut JNIEnv, ctx: Ctx<'_>, keep: bool) -> Option<String> {
     let thrown = match env.exception_occurred() {
         Ok(t) => t,
         Err(_) => return None,
@@ -345,7 +493,34 @@ fn take_exception_impl(env: &mut JNIEnv, ctx: &str, keep: bool) -> Option<String
     Some(call_to_string(env, &obj).unwrap_or_else(|| ctx.to_string()))
 }
 
+/// 宿主是否打开了每次 eval 的 `[timing]` 日志（`NativeBsh.timingLog`）。
+pub fn timing_log_enabled(env: &mut JNIEnv) -> bool {
+    let cls = match env.find_class("me/lengyu/rbsh/engine/NativeBsh") {
+        Ok(c) => c,
+        Err(_) => {
+            let _ = env.exception_clear();
+            return false;
+        }
+    };
+    let on = matches!(
+        env.get_static_field(&cls, "timingLog", "Z"),
+        Ok(JValueOwned::Bool(b)) if b != 0
+    );
+    clear_pending(env);
+    on
+}
+
 fn call_to_string(env: &mut JNIEnv, obj: &JObject) -> Option<String> {
+    let got = call_to_string_inner(env, obj);
+    if got.is_none() {
+        // `toString()` 自身抛出时 JNI 只返回 Err，挂起异常必须在这里清掉，
+        // 否则下一次 `call_bridge` 会把它当成那一次调用的错误。
+        clear_pending(env);
+    }
+    got
+}
+
+fn call_to_string_inner(env: &mut JNIEnv, obj: &JObject) -> Option<String> {
     let v = env.call_method(obj, "toString", SIG_TO_STRING, &[]).ok()?;
     let ret = match v {
         JValueOwned::Object(o) => o,
@@ -399,10 +574,13 @@ where
 // `find_class` + `GetMethodID`。JavaBridge 与包装类都是固定类、签名是常量，
 // 循环里几十万次调用时这些字符串查找占了大头，因此缓存成进程级全局表。
 
-/// 数值装箱用的包装类：类引用 + 构造器 + 拆箱方法。
+/// 数值装箱用的包装类：类引用 + `valueOf` 静态方法 + 拆箱方法。
+///
+/// 装箱走 `valueOf` 而不是构造器：`Integer.valueOf` 等对 -128..127 有缓存，
+/// 循环变量、数组下标这类小值不再每次新分配对象。
 struct Wrapper {
     cls: GlobalRef,
-    ctor: JMethodID,
+    value_of: JStaticMethodID,
     value: JMethodID,
 }
 
@@ -418,11 +596,110 @@ struct Cache {
     char: Option<Wrapper>,
     byte: Option<Wrapper>,
     short: Option<Wrapper>,
+    /// 类名 → 全局类引用；`None` 表示这个类名 JNI 找不到。
+    classes: Mutex<HashMap<String, Option<GlobalRef>>>,
+    /// Java 类的不变事实（有无某方法、是否接口、可赋值性），
+    /// 键为用 `\u{1}` 连接的参数，值为结论。
+    facts: Mutex<HashMap<String, bool>>,
+    /// `RetHolder` 的 `tag` / `value` 字段 ID。
+    ret_fields: OnceLock<(JFieldID, JFieldID)>,
+    /// 高频实例方法的方法 ID（[`fast_instance`]），`None` 表示初始化失败、快路径不可用。
+    fast: OnceLock<Option<FastIds>>,
 }
 
 static CACHE: OnceLock<Cache> = OnceLock::new();
 
-fn wrapper(env: &mut JNIEnv, class: &str, ctor: &str, name: &str, sig: &str) -> Option<Wrapper> {
+/// `StringBuilder` / `List` 上几个高频实例方法的方法 ID。
+///
+/// `call_method` 带 `JMethodID` 时不再经过 `JavaBridge.invoke`（建字符串、建实参数组、
+/// 解析类、匹配重载、`Method.invoke`），循环里的 `sb.append` / `list.get` 省掉大半开销。
+/// 方法 ID 从声明类上取，调用时 JNI 仍按实例的真实类型做虚分派。
+struct FastIds {
+    /// `java.lang.StringBuilder`，兼作 `IsInstanceOf` 判定。
+    sb: GlobalRef,
+    sb_append_str: JMethodID,
+    sb_append_int: JMethodID,
+    sb_append_long: JMethodID,
+    sb_append_char: JMethodID,
+    sb_append_bool: JMethodID,
+    sb_append_double: JMethodID,
+    sb_append_float: JMethodID,
+    sb_append_obj: JMethodID,
+    /// `new StringBuilder()` / `new StringBuilder(String)`。
+    sb_ctor: JMethodID,
+    sb_ctor_str: JMethodID,
+    sb_to_string: JMethodID,
+    /// `java.util.List` 接口，兼作 `IsInstanceOf` 判定。
+    list: GlobalRef,
+    list_size: JMethodID,
+    list_is_empty: JMethodID,
+    list_get: JMethodID,
+    list_add: JMethodID,
+    /// `java.lang.String`（final，按类判定即可）。
+    string: GlobalRef,
+}
+
+const SIG_SB_APPEND: &str = "Ljava/lang/StringBuilder;";
+const SIG_LIST_GET: &str = "(I)Ljava/lang/Object;";
+const SIG_LIST_ADD: &str = "(Ljava/lang/Object;)Z";
+
+fn fast_ids(env: &mut JNIEnv) -> Option<&'static FastIds> {
+    let c = cache(env)?;
+    if let Some(f) = c.fast.get() {
+        return f.as_ref();
+    }
+    let _ = c.fast.set(build_fast_ids(env));
+    c.fast.get().and_then(|f| f.as_ref())
+}
+
+fn build_fast_ids(env: &mut JNIEnv) -> Option<FastIds> {
+    fn method(env: &mut JNIEnv, cls: &JClass, name: &str, sig: &str) -> Option<JMethodID> {
+        match env.get_method_id(cls, name, sig) {
+            Ok(id) => Some(id),
+            Err(_) => {
+                let _ = env.exception_clear();
+                None
+            }
+        }
+    }
+    fn find<'a>(env: &mut JNIEnv<'a>, name: &str) -> Option<JClass<'a>> {
+        match env.find_class(name) {
+            Ok(c) => Some(c),
+            Err(_) => {
+                let _ = env.exception_clear();
+                None
+            }
+        }
+    }
+    let sb = find(env, "java/lang/StringBuilder")?;
+    let list = find(env, "java/util/List")?;
+    let string = find(env, "java/lang/String")?;
+    let ids = FastIds {
+        sb_append_str: method(env, &sb, "append", &format!("(Ljava/lang/String;){SIG_SB_APPEND}"))?,
+        sb_append_int: method(env, &sb, "append", &format!("(I){SIG_SB_APPEND}"))?,
+        sb_append_long: method(env, &sb, "append", &format!("(J){SIG_SB_APPEND}"))?,
+        sb_append_char: method(env, &sb, "append", &format!("(C){SIG_SB_APPEND}"))?,
+        sb_append_bool: method(env, &sb, "append", &format!("(Z){SIG_SB_APPEND}"))?,
+        sb_append_double: method(env, &sb, "append", &format!("(D){SIG_SB_APPEND}"))?,
+        sb_append_float: method(env, &sb, "append", &format!("(F){SIG_SB_APPEND}"))?,
+        sb_append_obj: method(env, &sb, "append", &format!("(Ljava/lang/Object;){SIG_SB_APPEND}"))?,
+        sb_ctor: method(env, &sb, "<init>", "()V")?,
+        sb_ctor_str: method(env, &sb, "<init>", "(Ljava/lang/String;)V")?,
+        sb_to_string: method(env, &sb, "toString", SIG_TO_STRING)?,
+        list_size: method(env, &list, "size", "()I")?,
+        list_is_empty: method(env, &list, "isEmpty", "()Z")?,
+        list_get: method(env, &list, "get", SIG_LIST_GET)?,
+        list_add: method(env, &list, "add", SIG_LIST_ADD)?,
+        sb: env.new_global_ref(&sb).ok()?,
+        list: env.new_global_ref(&list).ok()?,
+        string: env.new_global_ref(&string).ok()?,
+    };
+    let _ = env.exception_clear();
+    Some(ids)
+}
+
+/// `class` 的全名（斜杠分隔）、`factory` 是 `valueOf` 的签名、`name` / `sig` 是拆箱方法。
+fn wrapper(env: &mut JNIEnv, class: &str, factory: &str, name: &str, sig: &str) -> Option<Wrapper> {
     let cls = match env.find_class(class) {
         Ok(c) => c,
         Err(_) => {
@@ -430,10 +707,26 @@ fn wrapper(env: &mut JNIEnv, class: &str, ctor: &str, name: &str, sig: &str) -> 
             return None;
         }
     };
-    let ctor = env.get_method_id(&cls, "<init>", ctor).ok()?;
-    let value = env.get_method_id(&cls, name, sig).ok()?;
+    let value_of = match env.get_static_method_id(&cls, "valueOf", factory) {
+        Ok(id) => id,
+        Err(_) => {
+            let _ = env.exception_clear();
+            return None;
+        }
+    };
+    let value = match env.get_method_id(&cls, name, sig) {
+        Ok(id) => id,
+        Err(_) => {
+            let _ = env.exception_clear();
+            return None;
+        }
+    };
     let cls = env.new_global_ref(&cls).ok()?;
-    Some(Wrapper { cls, ctor, value })
+    Some(Wrapper {
+        cls,
+        value_of,
+        value,
+    })
 }
 
 fn cache(env: &mut JNIEnv) -> Option<&'static Cache> {
@@ -451,14 +744,18 @@ fn cache(env: &mut JNIEnv) -> Option<&'static Cache> {
     let built = Cache {
         bridge,
         ids: Mutex::new(HashMap::new()),
-        boolean: wrapper(env, "java/lang/Boolean", "(Z)V", "booleanValue", "()Z"),
-        int: wrapper(env, "java/lang/Integer", "(I)V", "intValue", "()I"),
-        long: wrapper(env, "java/lang/Long", "(J)V", "longValue", "()J"),
-        double: wrapper(env, "java/lang/Double", "(D)V", "doubleValue", "()D"),
-        float: wrapper(env, "java/lang/Float", "(F)V", "floatValue", "()F"),
-        char: wrapper(env, "java/lang/Character", "(C)V", "charValue", "()C"),
-        byte: wrapper(env, "java/lang/Byte", "(B)V", "intValue", "()I"),
-        short: wrapper(env, "java/lang/Short", "(S)V", "intValue", "()I"),
+        boolean: wrapper(env, "java/lang/Boolean", "(Z)Ljava/lang/Boolean;", "booleanValue", "()Z"),
+        int: wrapper(env, "java/lang/Integer", "(I)Ljava/lang/Integer;", "intValue", "()I"),
+        long: wrapper(env, "java/lang/Long", "(J)Ljava/lang/Long;", "longValue", "()J"),
+        double: wrapper(env, "java/lang/Double", "(D)Ljava/lang/Double;", "doubleValue", "()D"),
+        float: wrapper(env, "java/lang/Float", "(F)Ljava/lang/Float;", "floatValue", "()F"),
+        char: wrapper(env, "java/lang/Character", "(C)Ljava/lang/Character;", "charValue", "()C"),
+        byte: wrapper(env, "java/lang/Byte", "(B)Ljava/lang/Byte;", "intValue", "()I"),
+        short: wrapper(env, "java/lang/Short", "(S)Ljava/lang/Short;", "intValue", "()I"),
+        classes: Mutex::new(HashMap::new()),
+        facts: Mutex::new(HashMap::new()),
+        ret_fields: OnceLock::new(),
+        fast: OnceLock::new(),
     };
     // 并发初始化时只有先到的一份生效，其余线程直接复用。
     let _ = CACHE.set(built);
@@ -533,6 +830,18 @@ fn wrapper_of(c: &Cache, k: Boxed) -> Option<&Wrapper> {
 }
 
 /// 把基本类型装箱成包装类对象。
+/// `byte` / `short` 没有缓存包装器，直接按原类型装箱。
+fn box_narrow<'local>(
+    env: &mut JNIEnv<'local>,
+    class: &str,
+    sig: &str,
+    arg: JValue,
+) -> Result<JObject<'local>, String> {
+    let cls = env.find_class(class).map_err(|e| e.to_string())?;
+    env.new_object(&cls, sig, &[arg])
+        .map_err(|e| e.to_string())
+}
+
 fn box_prim<'local>(
     env: &mut JNIEnv<'local>,
     k: Boxed,
@@ -541,20 +850,31 @@ fn box_prim<'local>(
     match cache(env).and_then(|c| wrapper_of(c, k)) {
         Some(w) => {
             let raw = [arg.as_jni()];
-            unsafe { env.new_object_unchecked(&w.cls, w.ctor, &raw) }.map_err(|e| e.to_string())
+            // SAFETY: 方法 ID 来自 `wrapper` 的签名查找，实参个数、类型与签名一致。
+            let ret = unsafe {
+                env.call_static_method_unchecked(&w.cls, w.value_of, ReturnType::Object, &raw)
+            }
+            .map_err(|e| e.to_string())?;
+            Ok(take_obj(ret))
         }
         None => {
             // 缓存没建立起来（极端情况）时退回按名字查找
             let (class, sig) = match k {
-                Boxed::Bool => ("java/lang/Boolean", "(Z)V"),
-                Boxed::Int => ("java/lang/Integer", "(I)V"),
-                Boxed::Long => ("java/lang/Long", "(J)V"),
-                Boxed::Double => ("java/lang/Double", "(D)V"),
-                Boxed::Float => ("java/lang/Float", "(F)V"),
-                Boxed::Char => ("java/lang/Character", "(C)V"),
+                Boxed::Bool => ("java/lang/Boolean", "(Z)Ljava/lang/Boolean;"),
+                Boxed::Int => ("java/lang/Integer", "(I)Ljava/lang/Integer;"),
+                Boxed::Long => ("java/lang/Long", "(J)Ljava/lang/Long;"),
+                Boxed::Double => ("java/lang/Double", "(D)Ljava/lang/Double;"),
+                Boxed::Float => ("java/lang/Float", "(F)Ljava/lang/Float;"),
+                Boxed::Char => ("java/lang/Character", "(C)Ljava/lang/Character;"),
             };
             let cls = env.find_class(class).map_err(|e| e.to_string())?;
-            env.new_object(&cls, sig, &[arg]).map_err(|e| e.to_string())
+            let ret = env
+                .call_static_method(&cls, "valueOf", sig, &[arg])
+                .map_err(|e| e.to_string())?;
+            Ok(match ret {
+                JValueOwned::Object(o) => o,
+                _ => JObject::null(),
+            })
         }
     }
 }
@@ -570,11 +890,49 @@ fn unbox<'local>(
     unsafe { env.call_method_unchecked(obj, w.value, ret, &[]) }.ok()
 }
 
+thread_local! {
+    /// `to_java` 的当前嵌套深度（按线程计）。自引用的脚本数组（`a[0] = a`）转成
+    /// Java 数组时会无限递归直到栈溢出、带走整个进程，所以用上限把它变成普通错误。
+    static TO_JAVA_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// `from_java` 的当前嵌套深度（按线程计）。宿主把自引用的 Java 数组交给脚本时，
+    /// 不设上限会一路递归到 Java 栈溢出（实测得到 `StackOverflowError`）。
+    static FROM_JAVA_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// 递归深度上限；退出作用域时自动减一，函数提前 return 也不会漏减。
+struct FromJavaDepth;
+
+impl Drop for FromJavaDepth {
+    fn drop(&mut self) {
+        FROM_JAVA_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    }
+}
+
+/// 递归深度上限；退出作用域时自动减一，函数提前 return 也不会漏减。
+struct ToJavaDepth;
+
+impl Drop for ToJavaDepth {
+    fn drop(&mut self) {
+        TO_JAVA_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    }
+}
+
 /// 把解释器的值装箱成一个 Java 对象（用于 Object[] 实参）。
 pub fn to_java<'local>(env: &mut JNIEnv<'local>, v: &Value) -> Result<JObject<'local>, String> {
+    let depth = TO_JAVA_DEPTH.with(|d| {
+        let n = d.get() + 1;
+        d.set(n);
+        n
+    });
+    if depth > 64 {
+        return Err("array nesting too deep or self-referencing array".to_string());
+    }
+    let _guard = ToJavaDepth;
     match v {
         Value::Null => Ok(JObject::null()),
         Value::Bool(b) => box_prim(env, Boxed::Bool, JValue::Bool(*b as u8)),
+        Value::Byte(i) => box_narrow(env, "java/lang/Byte", "(B)V", JValue::Byte(*i as i8)),
+        Value::Short(i) => box_narrow(env, "java/lang/Short", "(S)V", JValue::Short(*i as i16)),
         Value::Int(i) => {
             if *i >= i32::MIN as i64 && *i <= i32::MAX as i64 {
                 box_prim(env, Boxed::Int, JValue::Int(*i as i32))
@@ -590,9 +948,18 @@ pub fn to_java<'local>(env: &mut JNIEnv<'local>, v: &Value) -> Result<JObject<'l
             Ok(js.into())
         }
         Value::Char(c) => box_prim(env, Boxed::Char, JValue::Char(*c)),
-        Value::Obj(g) => Ok(global_obj(g)),
+        // 值离开 Rust 交给 Java：代理一旦传出去就可能被 Java 长期持有并回调。
+        Value::Obj(g) => {
+            pin_proxy(v);
+            Ok(global_obj(g))
+        }
         // 脚本 lambda 转成 Java 侧标记对象，由 JavaBridge 在需要时生成接口代理
-        Value::Lambda(c) => lambda_handle(env, current_session(), c.id),
+        Value::Lambda(c) => {
+            // 只带走 id 标记的闭包必须由会话强引用：Java 稍后（可能在别的线程）
+            // 按 id 回调时，闭包不能已随 Value 释放。
+            crate::interp::register_lambda_current(c.clone());
+            lambda_handle(env, current_session(), c.id)
+        }
         // 方法引用同样转成标记对象，用负 id 区分
         Value::MethodRef(target, name) => {
             let id = register_method_ref((**target).clone(), name.clone());
@@ -723,7 +1090,7 @@ pub fn to_java<'local>(env: &mut JNIEnv<'local>, v: &Value) -> Result<JObject<'l
                     let elem_class = elem.as_deref().filter(|e| is_class(env, e));
                     let arr = match elem_class {
                         Some(name) => match class_object_inner(env, name) {
-                            Ok(Value::Obj(g)) => env.new_object_array(n, &g, JObject::null()),
+                            Ok(Value::Obj(g)) => env.new_object_array(n, &*g, JObject::null()),
                             _ => env.new_object_array(n, "java/lang/Object", JObject::null()),
                         },
                         None => env.new_object_array(n, "java/lang/Object", JObject::null()),
@@ -760,7 +1127,7 @@ pub fn to_java<'local>(env: &mut JNIEnv<'local>, v: &Value) -> Result<JObject<'l
 /// 否则 `new int[] { "x" }` 会悄悄得到一个 0 元素。
 fn array_elem_i64(v: &Value, ty: &str) -> Result<i64, String> {
     match v {
-        Value::Int(i) | Value::Long(i) => Ok(*i),
+        Value::Int(i) | Value::Long(i) | Value::Byte(i) | Value::Short(i) => Ok(*i),
         Value::Float32(f) => Ok(*f as i64),
         Value::Float(f) => Ok(*f as i64),
         Value::Char(c) => Ok(*c as i64),
@@ -771,7 +1138,7 @@ fn array_elem_i64(v: &Value, ty: &str) -> Result<i64, String> {
 
 fn array_elem_f64(v: &Value, ty: &str) -> Result<f64, String> {
     match v {
-        Value::Int(i) | Value::Long(i) => Ok(*i as f64),
+        Value::Int(i) | Value::Long(i) | Value::Byte(i) | Value::Short(i) => Ok(*i as f64),
         Value::Float32(f) => Ok(*f as f64),
         Value::Float(f) => Ok(*f),
         Value::Char(c) => Ok(*c as f64),
@@ -786,6 +1153,8 @@ fn value_kind(v: &Value) -> &'static str {
         Value::Null => "null",
         Value::Bool(_) => "boolean",
         Value::Int(_) => "int",
+        Value::Byte(_) => "byte",
+        Value::Short(_) => "short",
         Value::Long(_) => "long",
         Value::Float(_) => "double",
         Value::Float32(_) => "float",
@@ -801,7 +1170,7 @@ fn value_kind(v: &Value) -> &'static str {
 
 fn num_i64(v: &Value) -> i64 {
     match v {
-        Value::Int(i) | Value::Long(i) => *i,
+        Value::Int(i) | Value::Long(i) | Value::Byte(i) | Value::Short(i) => *i,
         Value::Float32(f) => *f as i64,
         Value::Float(f) => *f as i64,
         Value::Char(c) => *c as i64,
@@ -812,7 +1181,7 @@ fn num_i64(v: &Value) -> i64 {
 
 fn num_f64(v: &Value) -> f64 {
     match v {
-        Value::Int(i) | Value::Long(i) => *i as f64,
+        Value::Int(i) | Value::Long(i) | Value::Byte(i) | Value::Short(i) => *i as f64,
         Value::Float32(f) => *f as f64,
         Value::Float(f) => *f,
         Value::Char(c) => *c as f64,
@@ -836,13 +1205,14 @@ fn args_array<'local>(
     Ok(arr.into())
 }
 
-fn call_bridge<'local>(
+fn call_bridge<'local, 'a>(
     env: &mut JNIEnv<'local>,
     method: &str,
     sig: &str,
     args: &[JValue],
-    ctx: &str,
+    ctx: impl Into<Ctx<'a>>,
 ) -> Result<JObject<'local>, String> {
+    let ctx = ctx.into();
     let Some((c, id)) = bridge(env, method, sig) else {
         return Err(format!("{ctx}: JavaBridge.{method} not found"));
     };
@@ -866,13 +1236,14 @@ fn call_bridge<'local>(
 ///
 /// 走 `bridge()` 的类引用/方法 ID 缓存：`is_class`、`has_static_method` 在
 /// 静态调用判定里每次都要查一遍，早先每次都 `FindClass` 一次 JavaBridge。
-fn call_bridge_bool(
+fn call_bridge_bool<'a>(
     env: &mut JNIEnv,
     method: &str,
     sig: &str,
     args: &[JValue],
-    ctx: &str,
+    ctx: impl Into<Ctx<'a>>,
 ) -> Result<bool, String> {
+    let ctx = ctx.into();
     let Some((c, id)) = bridge(env, method, sig) else {
         return Err(format!("{ctx}: JavaBridge.{method} not found"));
     };
@@ -902,6 +1273,7 @@ enum Kind {
     Byte,
     Short,
     Script,
+    Lambda,
     Other,
 }
 
@@ -937,21 +1309,84 @@ fn call_bridge_int(
 /// 失败时按普通对象处理，保持与旧实现一致的宽松语义。
 fn object_kind(env: &mut JNIEnv, obj: &JObject) -> Kind {
     match call_bridge_int(env, "typeTag", SIG_TYPE_TAG, &[JValue::Object(obj)]) {
-        Ok(1) => Kind::Array,
-        Ok(2) => Kind::Str,
-        Ok(3) => Kind::Int,
-        Ok(4) => Kind::Long,
+        Ok(t) => kind_from_tag(t),
+        // 失败时按普通对象处理，保持与旧实现一致的宽松语义。
+        Err(_) => Kind::Other,
+    }
+}
+
+fn kind_from_tag(t: i32) -> Kind {
+    match t {
+        1 => Kind::Array,
+        2 => Kind::Str,
+        3 => Kind::Int,
+        4 => Kind::Long,
         // Byte / Short 要各自用本类的 intValue，不能共用 Integer 的 ID
-        Ok(11) => Kind::Byte,
-        Ok(12) => Kind::Short,
-        Ok(5) => Kind::Double,
-        Ok(6) => Kind::Float,
-        Ok(7) => Kind::Bool,
-        Ok(8) => Kind::Char,
-        Ok(9) => Kind::Script,
-        Ok(0) => Kind::Null,
+        11 => Kind::Byte,
+        12 => Kind::Short,
+        5 => Kind::Double,
+        6 => Kind::Float,
+        7 => Kind::Bool,
+        8 => Kind::Char,
+        9 => Kind::Script,
+        13 => Kind::Lambda,
+        0 => Kind::Null,
         _ => Kind::Other,
     }
+}
+
+/// 调用返回 `RetHolder` 的 bridge 方法（Kotlin 已顺手算好返回值分类），
+/// 一次取回 `(分类, 值)`，省掉 `typeTag` 那次 JNI 往返。
+fn call_bridge_ret<'local, 'a>(
+    env: &mut JNIEnv<'local>,
+    method: &str,
+    sig: &str,
+    args: &[JValue],
+    ctx: impl Into<Ctx<'a>>,
+) -> Result<(Kind, JObject<'local>), String> {
+    let holder = call_bridge(env, method, sig, args, ctx)?;
+    // 必须在后续任何桥接调用之前读：容器按线程复用，下次调用会覆盖。
+    let Some(ids) = ret_fields(env, &holder) else {
+        return Ok((Kind::Other, holder));
+    };
+    let tag = env.get_field_unchecked(&holder, &ids.0, INT);
+    let value = env.get_field_unchecked(&holder, &ids.1, ReturnType::Object);
+    match (tag, value) {
+        (Ok(JValueOwned::Int(t)), Ok(JValueOwned::Object(value))) => {
+            Ok((kind_from_tag(t), JObject::from(value)))
+        }
+        _ => {
+            let _ = env.exception_clear();
+            Ok((Kind::Other, holder))
+        }
+    }
+}
+
+/// `RetHolder.tag` / `RetHolder.value` 的字段 ID，首次取到后缓存。
+fn ret_fields(env: &mut JNIEnv, holder: &JObject) -> Option<(JFieldID, JFieldID)> {
+    let c = cache(env)?;
+    if let Some(ids) = c.ret_fields.get() {
+        return Some(*ids);
+    }
+    let cls = match env.get_object_class(holder) {
+        Ok(cls) => cls,
+        Err(_) => {
+            let _ = env.exception_clear();
+            return None;
+        }
+    };
+    let (tag, value) = match (
+        env.get_field_id(&cls, "tag", "I"),
+        env.get_field_id(&cls, "value", "Ljava/lang/Object;"),
+    ) {
+        (Ok(tag), Ok(value)) => (tag, value),
+        _ => {
+            let _ = env.exception_clear();
+            return None;
+        }
+    };
+    let _ = c.ret_fields.set((tag, value));
+    c.ret_fields.get().copied()
 }
 
 /// 创建 Java 侧的 lambda 标记对象（LambdaHandle）。
@@ -1066,6 +1501,11 @@ fn class_name_to_elem(name: &str) -> String {
         if let Some(p) = prim {
             return format!("{p}[]");
         }
+        // 多维数组：`[[I` 的元素类型本身还是数组（`[I`），要递归剥一层，
+        // 否则原样返回后在 Kotlin 侧找不到类，退化成 `Object[]`。
+        if let Some(inner) = rest.strip_prefix('[') {
+            return format!("{}[]", class_name_to_elem(inner));
+        }
         if let Some(obj) = rest.strip_prefix('L') {
             return format!("{}[]", obj.trim_end_matches(';').replace('/', "."));
         }
@@ -1086,14 +1526,14 @@ fn prim_array_elems(env: &mut JNIEnv, obj: &JObject, comp: &str) -> Option<Vec<V
             let len = env.get_array_length(&arr).ok()? as usize;
             let mut buf = vec![0i8; len];
             env.get_byte_array_region(&arr, 0, &mut buf).ok()?;
-            Some(buf.into_iter().map(|v| Value::Int(v as i64)).collect())
+            Some(buf.into_iter().map(|v| Value::Byte(v as i64)).collect())
         }
         "short" => {
             let arr = unsafe { JShortArray::from_raw(obj.as_raw()) };
             let len = env.get_array_length(&arr).ok()? as usize;
             let mut buf = vec![0i16; len];
             env.get_short_array_region(&arr, 0, &mut buf).ok()?;
-            Some(buf.into_iter().map(|v| Value::Int(v as i64)).collect())
+            Some(buf.into_iter().map(|v| Value::Short(v as i64)).collect())
         }
         "int" => {
             let arr = unsafe { JIntArray::from_raw(obj.as_raw()) };
@@ -1178,14 +1618,14 @@ fn prim_array_sync(env: &mut JNIEnv, obj: &JObject, comp: &str, items: &mut Vec<
             JByteArray,
             get_byte_array_region,
             |v: &Value| num_i64(v) as i8,
-            |b: i8| Value::Int(b as i64)
+            |b: i8| Value::Byte(b as i64)
         ),
         "short" => sync!(
             i16,
             JShortArray,
             get_short_array_region,
             |v: &Value| num_i64(v) as i16,
-            |b: i16| Value::Int(b as i64)
+            |b: i16| Value::Short(b as i64)
         ),
         "int" => sync!(
             i32,
@@ -1275,7 +1715,22 @@ fn from_java_inner(env: &mut JNIEnv, obj: JObject) -> Result<Value, String> {
     if obj.is_null() {
         return Ok(Value::Null);
     }
-    match object_kind(env, &obj) {
+    let kind = object_kind(env, &obj);
+    from_java_kind(env, kind, obj)
+}
+
+/// 按已知的返回值分类转换；`kind` 由 Kotlin 侧随返回值一并给出，或来自 `typeTag`。
+fn from_java_kind(env: &mut JNIEnv, kind: Kind, obj: JObject) -> Result<Value, String> {
+    let _depth_guard = FromJavaDepth;
+    let depth = FROM_JAVA_DEPTH.with(|d| {
+        let n = d.get() + 1;
+        d.set(n);
+        n
+    });
+    if depth > 64 {
+        return Err("array nesting too deep or self-referencing array".to_string());
+    }
+    match kind {
         Kind::Null => Ok(Value::Null),
         // Java 数组（含基本类型数组）先由 bridge 装箱成 Object[]，再逐元素递归转换
         Kind::Array => {
@@ -1285,6 +1740,13 @@ fn from_java_inner(env: &mut JNIEnv, obj: JObject) -> Result<Value, String> {
             // 基本类型数组整块拷贝：逐元素装箱要几万次 JNI 往返，
             // 图片这类几十 KB 的 byte[] 会把会话闸门长时间占死。
             if let Some(name) = comp.as_deref() {
+                // 大的基本类型数组不展开：几十 KB 的图片数据展开后是 32 字节一个元素，
+                // 复制和内存都跟着涨。保持为 Java 数组本身，按下标逐个读写。
+                let prim = !name.ends_with("[]");
+                let big = raw_array_len(env, &obj).is_some_and(|n| n > LAZY_PRIM_ARRAY_ELEMS);
+                if prim && big {
+                    return as_object(env, &obj);
+                }
                 if let Some(vals) = prim_array_elems(env, &obj, name) {
                     let arr_val = ArrayVal::new(vals);
                     arr_val.set_elem(name);
@@ -1333,18 +1795,18 @@ fn from_java_inner(env: &mut JNIEnv, obj: JObject) -> Result<Value, String> {
         }
         Kind::Str => {
             let js: JString = obj.into();
-            Ok(Value::Str(get_string(env, &js)?))
+            Ok(Value::Str(get_string(env, &js)?.into()))
         }
         Kind::Int => match unbox(env, &obj, |c| c.int.as_ref(), INT) {
             Some(JValueOwned::Int(i)) => Ok(Value::Int(i as i64)),
             _ => as_object(env, &obj),
         },
         Kind::Byte => match unbox(env, &obj, |c| c.byte.as_ref(), INT) {
-            Some(JValueOwned::Int(i)) => Ok(Value::Int(i as i64)),
+            Some(JValueOwned::Int(i)) => Ok(Value::Byte(i as i8 as i64)),
             _ => as_object(env, &obj),
         },
         Kind::Short => match unbox(env, &obj, |c| c.short.as_ref(), INT) {
-            Some(JValueOwned::Int(i)) => Ok(Value::Int(i as i64)),
+            Some(JValueOwned::Int(i)) => Ok(Value::Short(i as i16 as i64)),
             _ => as_object(env, &obj),
         },
         Kind::Long => match unbox(env, &obj, |c| c.long.as_ref(), ReturnType::Primitive(Primitive::Long)) {
@@ -1377,6 +1839,16 @@ fn from_java_inner(env: &mut JNIEnv, obj: JObject) -> Result<Value, String> {
             }
             as_object(env, &obj)
         }
+        // lambda / 方法引用标记对象：尽量还原成原闭包，保证 `f == g`、`.name` 等语义。
+        // 闭包已不在会话的 lambda 表里（跨 eval）时退回普通 Java 对象。
+        Kind::Lambda => {
+            if let Ok(JValueOwned::Long(id)) = env.get_field(&obj, "id", "J") {
+                if let Some(v) = crate::interp::lambda_value_by_id(id) {
+                    return Ok(v);
+                }
+            }
+            as_object(env, &obj)
+        }
         Kind::Other => as_object(env, &obj),
     }
 }
@@ -1385,7 +1857,7 @@ fn as_object(env: &mut JNIEnv, obj: &JObject) -> Result<Value, String> {
     let g = env
         .new_global_ref(obj)
         .map_err(|e| format!("failed to retain the Java reference: {e}"))?;
-    Ok(Value::Obj(g))
+    Ok(Value::Obj(g.into()))
 }
 
 pub fn new_instance(env: &mut JNIEnv, class: &str, args: &[Value]) -> Result<Value, String> {
@@ -1393,24 +1865,73 @@ pub fn new_instance(env: &mut JNIEnv, class: &str, args: &[Value]) -> Result<Val
 }
 
 fn new_instance_inner(env: &mut JNIEnv, class: &str, args: &[Value]) -> Result<Value, String> {
+    // `new StringBuilder()` / `new StringBuilder("x")`：直接走缓存的构造器 ID。
+    if class == "java.lang.StringBuilder" && args.len() <= 1 {
+        if let Some(f) = fast_ids(env) {
+            let made: jni::errors::Result<Option<JObject>> = match args {
+                // 容量等其它构造形态不在快路径内，交给反射路径。
+                [] => unsafe { env.new_object_unchecked(&f.sb, f.sb_ctor, &[]) }.map(Some),
+                [Value::Str(s)] => {
+                    let js = new_string(env, s)?;
+                    let raw = [JValue::Object(&js).as_jni()];
+                    unsafe { env.new_object_unchecked(&f.sb, f.sb_ctor_str, &raw) }.map(Some)
+                }
+                _ => Ok(None),
+            };
+            let made = match made {
+                Ok(m) => m,
+                Err(e) => {
+                    return Err(take_exception(env, Ctx::Pair("new ", class))
+                        .unwrap_or_else(|| format!("new {class}: {e}")))
+                }
+            };
+            if let Some(o) = made {
+                return as_object(env, &o);
+            }
+        }
+    }
     let name = new_string(env, class)?;
     let arr = args_array(env, args)?;
-    let ret = call_bridge(
+    let (kind, ret) = call_bridge_ret(
         env,
-        "newInstance",
-        SIG_NEW,
+        "newInstanceRet",
+        SIG_NEW_RET,
         &[JValue::Object(&name), JValue::Object(&arr)],
-        &format!("new {class}"),
+        Ctx::Pair("new ", class),
     )?;
-    from_java_inner(env, ret)
+    from_java_kind(env, kind, ret)
 }
+
+/// 已知会原地修改引用类型数组实参的方法名。其它方法调用后不再回读对象数组（见 [`sync_args_back`]）。
+const MUTATES_OBJECT_ARRAY: &[&str] = &[
+    "sort",
+    "parallelSort",
+    "fill",
+    "shuffle",
+    "swap",
+    "reverse",
+    "arraycopy",
+    // `Collection.toArray(T[] a)`：数组够大时结果写在这个数组里
+    "toArray",
+];
+
+/// 回写时每批读取的元素数：每批开一层局部引用帧，用完即弹。
+const SYNC_BATCH: i32 = 256;
 
 /// Java 侧可能原地修改传入的数组（如 `SecureRandom.nextBytes`），
 /// 调用结束后把实参数组里的元素同步回脚本数组。
-fn sync_args_back(env: &mut JNIEnv, args_obj: &JObject, args: &[Value]) {
+///
+/// 基本类型数组每次都回读（一次 region 读 + 逐字节比较，没改动时不产生任何新值）。
+/// 引用类型数组的回读要走 `boxArray`（逐元素装箱，再逐个转成脚本值），开销与长度成正比，
+/// 而绝大多数调用（`String.format`、`getMessage(new Object[]{..})` 等）并不会改动数组，
+/// 所以只在方法名属于 [`MUTATES_OBJECT_ARRAY`] 时才回读。
+///
+/// 失败时返回错误而不是静默跳过：脚本继续拿旧数据执行，问题只会更难查。
+fn sync_args_back(env: &mut JNIEnv, args_obj: &JObject, args: &[Value], method: &str) -> Result<(), String> {
     if !args.iter().any(|a| matches!(a, Value::Array(_))) {
-        return;
+        return Ok(());
     }
+    let may_mutate_objects = MUTATES_OBJECT_ARRAY.contains(&method);
     let arr = unsafe { JObjectArray::from_raw(args_obj.as_raw()) };
     for (i, a) in args.iter().enumerate() {
         let Value::Array(items) = a else { continue };
@@ -1424,6 +1945,9 @@ fn sync_args_back(env: &mut JNIEnv, args_obj: &JObject, args: &[Value]) {
         // `write`/`decodeByteArray` 这类只读实参的调用占大多数，Java 没改过时
         // 连一个 Value 都不会新建；改过也只重写变动的那一段，不重建整个向量。
         let prim = prim_elem_name(&items.elem_type()).or_else(|| array_component_name(env, &el));
+        if prim.is_none() && !may_mutate_objects {
+            continue;
+        }
         if let Some(name) = prim {
             if prim_array_sync(env, &el, &name, &mut items.borrow_mut()) {
                 continue;
@@ -1443,22 +1967,207 @@ fn sync_args_back(env: &mut JNIEnv, args_obj: &JObject, args: &[Value]) {
             let boxed = unsafe { JObjectArray::from_raw(boxed.as_raw()) };
             let len = env.get_array_length(&boxed).map_err(|e| e.to_string())?;
             let mut out = Vec::with_capacity(len as usize);
-            for j in 0..len {
-                let e = env
-                    .get_object_array_element(&boxed, j)
-                    .map_err(|err| err.to_string())?;
-                out.push(from_java_inner(env, e)?);
+            // 元素的局部引用用完即弃：按批开帧，否则 512 个元素就会撑爆
+            // 调用方帧的局部引用表（`local reference table overflow` 直接 abort）。
+            let mut j = 0;
+            while j < len {
+                let end = (j + SYNC_BATCH).min(len);
+                env.push_local_frame(SYNC_BATCH)
+                    .map_err(|e| e.to_string())?;
+                let batch = (|| -> Result<(), String> {
+                    for k in j..end {
+                        let e = env
+                            .get_object_array_element(&boxed, k)
+                            .map_err(|err| err.to_string())?;
+                        out.push(from_java_inner(env, e)?);
+                    }
+                    Ok(())
+                })();
+                // 无论本批成败都要把帧弹掉；失败时优先上报本批的错误。
+                let popped = unsafe { env.pop_local_frame(&JObject::null()) };
+                if let Err(msg) = batch {
+                    return Err(msg);
+                }
+                popped.map_err(|e| e.to_string())?;
+                j = end;
             }
             Ok(out)
         })();
-        if let Ok(vals) = read {
-            let mut items = items.borrow_mut();
-            // 直接移动元素，避免逐个 clone 一份新的 Value
-            for (slot, v) in items.iter_mut().zip(vals) {
-                *slot = v;
-            }
+        let vals = read?;
+        let mut items = items.borrow_mut();
+        // 直接移动元素，避免逐个 clone 一份新的 Value
+        for (slot, v) in items.iter_mut().zip(vals) {
+            *slot = v;
         }
     }
+    Ok(())
+}
+
+/// 高频实例方法的快路径：`StringBuilder.append/toString`、`List.size/isEmpty/get/add`。
+///
+/// 直接用缓存的 `JMethodID` 调 `call_method`，不经过 `JavaBridge.invoke`。
+/// 返回 `None` 表示这个调用不适合快路径（实参形态不常见、目标不是这几个类），
+/// 交给反射路径，报错行为与之前完全一致。
+fn fast_instance(
+    env: &mut JNIEnv,
+    target: &Value,
+    method: &str,
+    args: &[Value],
+) -> Option<Result<Value, String>> {
+    let Value::Obj(g) = target else {
+        return None;
+    };
+    if !matches!(method, "append" | "toString" | "size" | "isEmpty" | "get" | "add") {
+        return None;
+    }
+    let f = fast_ids(env)?;
+    let obj = global_obj(g);
+    let ctx = Ctx::Pair("invoke ", method);
+    if env.is_instance_of(&obj, &f.sb).unwrap_or(false) {
+        match (method, args) {
+            ("append", [v]) => {
+                // 按实参类型选重载；脚本数组可能是 `char[]`（Kotlin 侧会匹配 `append(char[])`），
+                // null 在 Java 里也有歧义，这两种留给反射路径。
+                let (id, arg) = match v {
+                    Value::Int(i) if *i >= i32::MIN as i64 && *i <= i32::MAX as i64 => {
+                        (f.sb_append_int, JValue::Int(*i as i32))
+                    }
+                    Value::Byte(i) | Value::Short(i) => (f.sb_append_int, JValue::Int(*i as i32)),
+                    Value::Int(i) | Value::Long(i) => (f.sb_append_long, JValue::Long(*i)),
+                    Value::Char(c) => (f.sb_append_char, JValue::Char(*c)),
+                    Value::Bool(b) => (f.sb_append_bool, JValue::Bool(*b as u8)),
+                    Value::Float(d) => (f.sb_append_double, JValue::Double(*d)),
+                    Value::Float32(x) => (f.sb_append_float, JValue::Float(*x)),
+                    Value::Null | Value::Array(_) => return None,
+                    // 字符串和其余对象要先转成局部引用，单独在下面处理
+                    _ => {
+                        let a = match v {
+                            Value::Str(s) => new_string(env, s).map(|j| j.into()),
+                            _ => to_java(env, v),
+                        };
+                        let a = match a {
+                            Ok(a) => a,
+                            Err(e) => return Some(Err(e)),
+                        };
+                        let id = if matches!(v, Value::Str(_)) {
+                            f.sb_append_str
+                        } else {
+                            f.sb_append_obj
+                        };
+                        let r = call1(env, &obj, id, ReturnType::Object, JValue::Object(&a));
+                        return Some(fast_result(env, ctx, r).map(|_| target.clone()));
+                    }
+                };
+                let r = call1(env, &obj, id, ReturnType::Object, arg);
+                return Some(fast_result(env, ctx, r).map(|_| target.clone()));
+            }
+            ("toString", []) => {
+                let r = call0(env, &obj, f.sb_to_string, ReturnType::Object);
+                return Some(fast_result(env, ctx, r).and_then(|ret| fast_string(env, ret)));
+            }
+            _ => return None,
+        }
+    }
+    if env.is_instance_of(&obj, &f.list).unwrap_or(false) {
+        match (method, args) {
+            ("size", []) => {
+                let r = call0(env, &obj, f.list_size, INT);
+                return Some(fast_result(env, ctx, r).map(|v| match v {
+                    JValueOwned::Int(i) => Value::Int(i as i64),
+                    _ => Value::Int(0),
+                }));
+            }
+            ("isEmpty", []) => {
+                let r = call0(env, &obj, f.list_is_empty, ReturnType::Primitive(Primitive::Boolean));
+                return Some(fast_result(env, ctx, r).map(|v| match v {
+                    JValueOwned::Bool(b) => Value::Bool(b != 0),
+                    _ => Value::Bool(false),
+                }));
+            }
+            ("get", [Value::Int(i)]) if *i >= i32::MIN as i64 && *i <= i32::MAX as i64 => {
+                let r = call1(env, &obj, f.list_get, ReturnType::Object, JValue::Int(*i as i32));
+                return Some(fast_result(env, ctx, r).and_then(|ret| fast_object(env, ret)));
+            }
+            ("add", [v]) if !matches!(v, Value::Null) => {
+                let a = match to_java(env, v) {
+                    Ok(a) => a,
+                    Err(e) => return Some(Err(e)),
+                };
+                let r = call1(env, &obj, f.list_add, ReturnType::Primitive(Primitive::Boolean), JValue::Object(&a));
+                return Some(fast_result(env, ctx, r).map(|x| match x {
+                    JValueOwned::Bool(b) => Value::Bool(b != 0),
+                    _ => Value::Bool(false),
+                }));
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// 快路径的单实参调用；方法 ID 来自 [`build_fast_ids`] 的签名查找，实参与签名一致。
+fn call1<'local>(
+    env: &mut JNIEnv<'local>,
+    obj: &JObject,
+    id: JMethodID,
+    ret: ReturnType,
+    arg: JValue,
+) -> jni::errors::Result<JValueOwned<'local>> {
+    let raw = [arg.as_jni()];
+    unsafe { env.call_method_unchecked(obj, id, ret, &raw) }
+}
+
+/// 快路径的无实参调用。
+fn call0<'local>(
+    env: &mut JNIEnv<'local>,
+    obj: &JObject,
+    id: JMethodID,
+    ret: ReturnType,
+) -> jni::errors::Result<JValueOwned<'local>> {
+    unsafe { env.call_method_unchecked(obj, id, ret, &[]) }
+}
+
+/// 快路径调用的收尾：Java 抛异常时转成错误（与反射路径一致：保留异常对象供 `catch` 绑定，
+/// 文案用异常自己的 `toString()`）。
+fn fast_result<'local>(
+    env: &mut JNIEnv<'local>,
+    ctx: Ctx<'_>,
+    r: jni::errors::Result<JValueOwned<'local>>,
+) -> Result<JValueOwned<'local>, String> {
+    let r = match r {
+        Ok(v) => v,
+        Err(e) => {
+            return Err(take_exception(env, ctx).unwrap_or_else(|| format!("{ctx}: {e}")));
+        }
+    };
+    match take_exception(env, ctx) {
+        Some(msg) => Err(msg),
+        None => Ok(r),
+    }
+}
+
+/// 把 `Object` 返回值转成脚本值：String 直接取，其余交给通用转换（分类仍由 Kotlin 给出）。
+fn fast_object<'local>(env: &mut JNIEnv<'local>, ret: JValueOwned<'local>) -> Result<Value, String> {
+    let ret = take_obj(ret);
+    if ret.is_null() {
+        return Ok(Value::Null);
+    }
+    let is_str = match fast_ids(env) {
+        Some(f) => env.is_instance_of(&ret, &f.string).unwrap_or(false),
+        None => false,
+    };
+    if is_str {
+        return fast_string(env, JValueOwned::Object(ret));
+    }
+    from_java(env, ret)
+}
+
+fn fast_string(env: &mut JNIEnv, ret: JValueOwned) -> Result<Value, String> {    let ret = take_obj(ret);
+    if ret.is_null() {
+        return Ok(Value::Null);
+    }
+    let js: JString = ret.into();
+    Ok(Value::Str(get_string(env, &js)?.into()))
 }
 
 pub fn invoke(
@@ -1476,27 +2185,30 @@ fn invoke_inner(
     method: &str,
     args: &[Value],
 ) -> Result<Value, String> {
+    if let Some(r) = fast_instance(env, target, method, args) {
+        return r;
+    }
     let obj = to_java(env, target)?;
     let name = new_string(env, method)?;
     let arr = args_array(env, args)?;
-    let ret = call_bridge(
+    let (kind, ret) = call_bridge_ret(
         env,
-        "invoke",
-        SIG_INVOKE,
+        "invokeRet",
+        SIG_INVOKE_RET,
         &[
             JValue::Object(&obj),
             JValue::Object(&name),
             JValue::Object(&arr),
         ],
-        &format!("invoke {method}"),
+        Ctx::Pair("invoke ", method),
     )?;
-    sync_args_back(env, &arr, args);
+    sync_args_back(env, &arr, args, method)?;
     // builder 链（`sb.append(x).append(y)`）每次都返回 this：直接复用原来的
     // GlobalRef，省掉一次 NewGlobalRef + DeleteGlobalRef 和全局引用表的增删。
     if matches!(target, Value::Obj(_)) && env.is_same_object(&obj, &ret).unwrap_or(false) {
         return Ok(target.clone());
     }
-    from_java_inner(env, ret)
+    from_java_kind(env, kind, ret)
 }
 
 /// `java.lang.reflect.Array` 的读写直接作用在脚本数组上。
@@ -1524,7 +2236,7 @@ fn array_reflect(method: &str, args: &[Value]) -> Option<Result<Value, String>> 
         return None;
     }
     let idx = match args.get(1) {
-        Some(Value::Int(i)) => *i,
+        Some(Value::Int(i) | Value::Byte(i) | Value::Short(i)) => *i,
         _ => return None,
     };
     let len = items.borrow().len() as i64;
@@ -1548,7 +2260,7 @@ fn array_reflect(method: &str, args: &[Value]) -> Option<Result<Value, String>> 
 /// 按反射方法名把值窄化成对应基本类型（`getInt`/`setInt` 等）。
 fn reflect_narrow(method: &str, v: &Value) -> Value {
     let as_i = match v {
-        Value::Int(i) | Value::Long(i) => *i,
+        Value::Int(i) | Value::Long(i) | Value::Byte(i) | Value::Short(i) => *i,
         Value::Float(f) => *f as i64,
         Value::Float32(f) => *f as i64,
         Value::Char(c) => *c as i64,
@@ -1557,8 +2269,8 @@ fn reflect_narrow(method: &str, v: &Value) -> Value {
     };
     match method {
         "getInt" => Value::Int(as_i as i32 as i64),
-        "getShort" => Value::Int(as_i as i16 as i64),
-        "getByte" => Value::Int(as_i as i8 as i64),
+        "getShort" => Value::Short(as_i as i16 as i64),
+        "getByte" => Value::Byte(as_i as i8 as i64),
         "getLong" => Value::Long(as_i),
         "getDouble" => Value::Float(match v {
             Value::Float(f) => *f,
@@ -1572,7 +2284,7 @@ fn reflect_narrow(method: &str, v: &Value) -> Value {
         }),
         "getBoolean" => Value::Bool(match v {
             Value::Bool(b) => *b,
-            Value::Int(i) => *i != 0,
+            Value::Int(i) | Value::Byte(i) | Value::Short(i) => *i != 0,
             _ => false,
         }),
         "getChar" => Value::Char((as_i & 0xFFFF) as u16),
@@ -1582,7 +2294,7 @@ fn reflect_narrow(method: &str, v: &Value) -> Value {
 
 fn as_long(v: &Value) -> Option<i64> {
     match v {
-        Value::Int(i) | Value::Long(i) => Some(*i),
+        Value::Int(i) | Value::Long(i) | Value::Byte(i) | Value::Short(i) => Some(*i),
         Value::Char(c) => Some(*c as i64),
         _ => None,
     }
@@ -1590,7 +2302,7 @@ fn as_long(v: &Value) -> Option<i64> {
 
 fn as_int(v: &Value) -> Option<i64> {
     match v {
-        Value::Int(i) => Some(*i),
+        Value::Int(i) | Value::Byte(i) | Value::Short(i) => Some(*i),
         Value::Char(c) => Some(*c as i64),
         _ => None,
     }
@@ -1599,7 +2311,7 @@ fn as_int(v: &Value) -> Option<i64> {
 /// 把数值实参按 Java 数值拓宽规则转成 `double`（int/long/float 都可拓宽）。
 fn as_f64_arg(v: &Value) -> Option<f64> {
     match v {
-        Value::Int(i) | Value::Long(i) => Some(*i as f64),
+        Value::Int(i) | Value::Long(i) | Value::Byte(i) | Value::Short(i) => Some(*i as f64),
         Value::Float(f) => Some(*f),
         Value::Float32(f) => Some(*f as f64),
         Value::Char(c) => Some(*c as f64),
@@ -1736,7 +2448,9 @@ fn system_arraycopy(args: &[Value]) -> Option<Value> {
         s[sp as usize..end as usize].to_vec()
     };
     let mut d = dst.borrow_mut();
-    if dp + len > d.len() as i64 {
+    // 与源端一致用 checked_add：`dp + len` 在 i64 上回绕后会通过检查，
+    // 之后 `dp as usize + i` 索引越界 panic。
+    if dp.checked_add(len)? > d.len() as i64 {
         return None;
     }
     for (i, v) in chunk.into_iter().enumerate() {
@@ -1798,7 +2512,7 @@ pub(crate) fn builtin_static(class: &str, method: &str, args: &[Value]) -> Optio
         // ---- Math / StrictMath：IEEE 语义确定的几个
         ("Math" | "StrictMath", "sqrt" | "floor" | "ceil") => {
             let d = match args.first()? {
-                Value::Int(i) | Value::Long(i) => *i as f64,
+                Value::Int(i) | Value::Long(i) | Value::Byte(i) | Value::Short(i) => *i as f64,
                 Value::Float(f) => *f,
                 Value::Float32(f) => *f as f64,
                 _ => return None,
@@ -1838,7 +2552,7 @@ pub(crate) fn builtin_static(class: &str, method: &str, args: &[Value]) -> Optio
                 "Integer" => (as_int(args.first()?)?, 32),
                 _ => (as_long(args.first()?)?, 64),
             };
-            Some(Value::Str(to_radix_string(v, method, bits)))
+            Some(Value::Str(to_radix_string(v, method, bits).into()))
         }
         ("Long", "rotateLeft") | ("Long", "rotateRight") => {
             let v = as_long(args.first()?)? as u64;
@@ -1860,7 +2574,7 @@ pub(crate) fn builtin_static(class: &str, method: &str, args: &[Value]) -> Optio
         }
         ("Math", "abs") | ("StrictMath", "abs") => Some(match args.first()? {
             // Java 的 abs(int) 在 MIN_VALUE 上溢出返回 MIN_VALUE，必须按 32 位取绝对值
-            Value::Int(i) => Value::Int((*i as i32).wrapping_abs() as i64),
+            Value::Int(i) | Value::Byte(i) | Value::Short(i) => Value::Int((*i as i32).wrapping_abs() as i64),
             Value::Long(i) => Value::Long(i.wrapping_abs()),
             Value::Char(c) => Value::Int(*c as i64),
             Value::Float32(f) => Value::Float32(f.abs()),
@@ -1910,6 +2624,21 @@ pub(crate) fn builtin_static(class: &str, method: &str, args: &[Value]) -> Optio
     }
 }
 
+/// `Integer.valueOf(int)` / `Long.valueOf(long)`：直接用缓存的 `valueOf` 方法 ID 装箱，
+/// 不经过 Kotlin 反射。其它重载（如 `valueOf(String)`）返回 `None` 交给反射路径。
+fn builtin_value_of(class: &str, method: &str, args: &[Value]) -> Option<(Boxed, i64)> {
+    if method != "valueOf" || args.len() != 1 {
+        return None;
+    }
+    match (class, &args[0]) {
+        ("Integer", Value::Int(i)) if *i >= i32::MIN as i64 && *i <= i32::MAX as i64 => {
+            Some((Boxed::Int, *i))
+        }
+        ("Long", Value::Long(i)) => Some((Boxed::Long, *i)),
+        _ => None,
+    }
+}
+
 /// 名字是否正好指向内建类本身（允许还没解析的简单名）。
 ///
 /// `com.foo.Math` 的简单名也是 `Math`，不能拿它走内建快路径。
@@ -1931,6 +2660,16 @@ pub fn call_static(
         if let Some(v) = builtin_static(class, method, args) {
             return Ok(v);
         }
+        if let Some(r) = builtin_value_of(simple_name(class), method, args) {
+            let (k, i) = r;
+            let arg = match k {
+                Boxed::Int => JValue::Int(i as i32),
+                _ => JValue::Long(i),
+            };
+            let boxed = box_prim(env, k, arg)?;
+            // 与反射路径一致：包装类返回值回到脚本时拆成基本类型。
+            return from_java(env, boxed);
+        }
     }
     if class == "java.lang.reflect.Array" {
         if let Some(r) = array_reflect(method, args) {
@@ -1949,20 +2688,22 @@ fn call_static_inner(
     let cls = new_string(env, class)?;
     let name = new_string(env, method)?;
     let arr = args_array(env, args)?;
-    let ret = call_bridge(
+    let (kind, ret) = call_bridge_ret(
         env,
-        "callStatic",
-        SIG_STATIC,
+        "callStaticRet",
+        SIG_STATIC_RET,
         &[
             JValue::Object(&cls),
             JValue::Object(&name),
             JValue::Object(&arr),
         ],
-        &format!("invoke static method {class}.{method}"),
+        Ctx::Quad("invoke static method ", class, ".", method),
     )?;
-    sync_args_back(env, &arr, args);
-    from_java_inner(env, ret)
+    sync_args_back(env, &arr, args, method)?;
+    from_java_kind(env, kind, ret)
+
 }
+
 
 pub fn get_static_field(env: &mut JNIEnv, class: &str, name: &str) -> Result<Value, String> {
     scoped(env, 8, |env| get_static_field_inner(env, class, name))
@@ -1975,14 +2716,14 @@ fn get_static_field_inner(
 ) -> Result<Value, String> {
     let cls = new_string(env, class)?;
     let field = new_string(env, name)?;
-    let ret = call_bridge(
+    let ret = call_bridge_ret(
         env,
-        "getStaticField",
-        SIG_STATIC_FIELD,
+        "getStaticFieldRet",
+        SIG_STATIC_FIELD_RET,
         &[JValue::Object(&cls), JValue::Object(&field)],
-        &format!("read static field {class}.{name}"),
+        Ctx::Quad("read static field ", class, ".", name),
     )?;
-    from_java_inner(env, ret)
+    from_java_kind(env, ret.0, ret.1)
 }
 
 pub fn get_field(env: &mut JNIEnv, target: &Value, name: &str) -> Result<Value, String> {
@@ -1992,14 +2733,14 @@ pub fn get_field(env: &mut JNIEnv, target: &Value, name: &str) -> Result<Value, 
 fn get_field_inner(env: &mut JNIEnv, target: &Value, name: &str) -> Result<Value, String> {
     let obj = to_java(env, target)?;
     let field = new_string(env, name)?;
-    let ret = call_bridge(
+    let ret = call_bridge_ret(
         env,
-        "getField",
-        SIG_FIELD,
+        "getFieldRet",
+        SIG_FIELD_RET,
         &[JValue::Object(&obj), JValue::Object(&field)],
-        &format!("read field {name}"),
+        Ctx::Pair("read field ", name),
     )?;
-    from_java_inner(env, ret)
+    from_java_kind(env, ret.0, ret.1)
 }
 
 pub fn iterate(env: &mut JNIEnv, v: &Value) -> Result<Vec<Value>, String> {
@@ -2047,6 +2788,193 @@ fn iterate_inner(env: &mut JNIEnv, v: &Value) -> Result<Vec<Value>, String> {
     Ok(items)
 }
 
+/// 惰性 for-each 第一步：对 `Iterable` 取 `iterator()` 并存成全局引用。
+///
+/// 返回 `Ok(None)` 表示这个对象不能按迭代器走（数组、基本类型等），调用方退回
+/// `iterate` 全量物化。迭代器不以数组形式落盘，所以无限 / 惰性序列不会 OOM。
+pub fn make_iter(env: &mut JNIEnv, v: &Value) -> Result<Option<Value>, String> {
+    scoped(env, 8, |env| {
+        let obj = to_java(env, v)?;
+        if obj.is_null() {
+            return Err(
+                "java.lang.NullPointerException: cannot iterate over null".to_string()
+            );
+        }
+        // 先查方法 ID：对象没有 iterator 方法时 ART 抛 NoSuchMethodError，
+        // 这里静默清掉并按「不可迭代」处理，由调用方决定退回物化还是报错。
+        let cls = env.get_object_class(&obj).map_err(|e| e.to_string())?;
+        let mid = match env.get_method_id(&cls, "iterator", "()Ljava/util/Iterator;") {
+            Ok(m) => m,
+            Err(_) => {
+                let _ = take_exception_quiet(env, "iterator");
+                return Ok(None);
+            }
+        };
+        // 方法 ID 取自 obj 自己的类，调用对象类型一定匹配。
+        let it = match unsafe { env.call_method_unchecked(&obj, mid, ReturnType::Object, &[]) } {
+            Ok(r) => match r.l() {
+                Ok(o) => o,
+                Err(_) => return Ok(None),
+            },
+            Err(_) => {
+                let thrown = take_exception(env, "iterator");
+                return match thrown {
+                    Some(msg) => Err(msg),
+                    None => Ok(None),
+                };
+            }
+        };
+        if it.is_null() {
+            return Ok(None);
+        }
+        let g = env.new_global_ref(&it).map_err(|e| e.to_string())?.into();
+        Ok(Some(Value::Obj(g)))
+    })
+}
+
+/// 惰性 for-each 每一步：有下一个元素就转换成脚本值，没有则返回 `None`。
+pub fn iter_next(env: &mut JNIEnv, it: &Value) -> Result<Option<Value>, String> {
+    scoped(env, 8, |env| {
+        let obj = to_java(env, it)?;
+        let more = env
+            .call_method(&obj, "hasNext", "()Z", &[])
+            .map_err(|e| e.to_string())?
+            .z()
+            .map_err(|e| e.to_string())?;
+        if !more {
+            return Ok(None);
+        }
+        let el = env
+            .call_method(&obj, "next", "()Ljava/lang/Object;", &[])
+            .map_err(|e| e.to_string())?
+            .l()
+            .map_err(|e| e.to_string())?;
+        from_java_inner(env, el).map(Some)
+    })
+}
+
+/// 超过这个元素数的基本类型数组不再展开成脚本数组（每个元素占 32 字节），
+/// 保持为 Java 数组本身，由脚本按下标逐个读写。
+pub const LAZY_PRIM_ARRAY_ELEMS: i32 = 4096;
+
+/// `v` 是否是没展开的 Java 数组。
+pub fn is_java_array(env: &mut JNIEnv, v: &Value) -> bool {
+    match v {
+        Value::Obj(g) => {
+            // SAFETY: `g` 是全局引用，在 `v` 存活期间一直有效，这里只借用不释放。
+            let obj = unsafe { JObject::from_raw(g.as_raw()) };
+            object_kind(env, &obj) == Kind::Array
+        }
+        _ => false,
+    }
+}
+
+/// 任意 Java 数组的长度（基本类型数组和对象数组都适用）；不是数组时返回 `None`。
+fn raw_array_len(env: &JNIEnv, obj: &JObject) -> Option<i32> {
+    // SAFETY: 只在调用方已确认 `obj` 是数组时调用；GetArrayLength 对任何数组都适用。
+    let arr = unsafe { JObjectArray::from_raw(obj.as_raw()) };
+    env.get_array_length(&arr).ok()
+}
+
+fn java_array_obj(v: &Value) -> Result<GlobalRef, String> {
+    match v {
+        Value::Obj(g) if !g.is_null() => Ok(GlobalRef::clone(g)),
+        _ => Err("java.lang.NullPointerException: array is null".to_string()),
+    }
+}
+
+/// 没展开的 Java 数组的长度；不是数组时返回 `None`。
+pub fn java_array_len(env: &JNIEnv, v: &Value) -> Option<i64> {
+    let Value::Obj(g) = v else { return None };
+    // SAFETY: 同 `is_java_array`。
+    let obj = unsafe { JObject::from_raw(g.as_raw()) };
+    raw_array_len(env, &obj).map(|n| n as i64)
+}
+
+/// 读没展开的 Java 数组的一个元素（`java.lang.reflect.Array.get`）。
+pub fn java_array_get(env: &mut JNIEnv, v: &Value, n: i64) -> Result<Value, String> {
+    scoped(env, 16, |env| {
+        let arr = java_array_obj(v)?;
+        let obj = unsafe { JObject::from_raw(arr.as_raw()) };
+        check_array_index(env, &obj, n)?;
+        let cls = class_ref(env, "java.lang.reflect.Array").ok_or("java.lang.reflect.Array not found")?;
+        let mid = env
+            .get_static_method_id(&cls, "get", "(Ljava/lang/Object;I)Ljava/lang/Object;")
+            .map_err(|e| e.to_string())?;
+        // SAFETY: 方法 ID 与签名、返回类型一一对应，参数类型与签名一致。
+        let res = unsafe { env
+            .call_static_method_unchecked(&cls, mid, ReturnType::Object, &[JValue::Object(&obj).as_jni(), JValue::Int(n as i32).as_jni()]) }
+            .map_err(|e| e.to_string())?;
+        if let Some(e) = take_exception(env, "java.lang.reflect.Array.get") {
+            return Err(e);
+        }
+        from_java_inner(env, res.l().map_err(|e| e.to_string())?)
+    })
+}
+
+fn check_array_index(env: &mut JNIEnv, obj: &JObject, n: i64) -> Result<(), String> {
+    let Some(len) = raw_array_len(env, obj) else {
+        return Err("not an array".to_string());
+    };
+    if n < 0 || n >= len as i64 {
+        return Err(format!(
+            "java.lang.ArrayIndexOutOfBoundsException: Index {n} out of bounds for length {len}"
+        ));
+    }
+    Ok(())
+}
+
+/// 写没展开的 Java 数组的一个元素。基本类型数组必须用 `setByte` 这类专用方法，
+/// 参数按组件类型换成对应的基本类型值。
+pub fn java_array_set(env: &mut JNIEnv, v: &Value, n: i64, val: &Value) -> Result<(), String> {
+    scoped(env, 16, |env| {
+        let arr = java_array_obj(v)?;
+        let obj = unsafe { JObject::from_raw(arr.as_raw()) };
+        check_array_index(env, &obj, n)?;
+        let cls = class_ref(env, "java.lang.reflect.Array").ok_or("java.lang.reflect.Array not found")?;
+        // 基本类型数组的组件类型名不带 `[]`（`byte`），统一成 `byte[]` 形式再分派。
+        let mut comp = array_component_name(env, &obj).unwrap_or_default();
+        if !comp.contains("[]") {
+            comp.push_str("[]");
+        }
+        let num = |want: &str| -> Result<f64, String> {
+            Ok(match val {
+                Value::Int(i) | Value::Byte(i) | Value::Short(i) => *i as f64,
+                Value::Long(i) => *i as f64,
+                Value::Float(f) => *f,
+                Value::Float32(f) => *f as f64,
+                Value::Char(c) => *c as f64,
+                _ => return Err(format!("incompatible types: {want} required")),
+            })
+        };
+        // (方法名, 返回值类型, 参数签名, 第三个参数)
+        let call = |env: &mut JNIEnv, m: &str, rt: ReturnType, sig: &str, third: JValue| -> Result<(), String> {
+            let mid = env.get_static_method_id(&cls, m, sig).map_err(|e| e.to_string())?;
+            // SAFETY: 同 `java_array_get`。
+            unsafe { env.call_static_method_unchecked(&cls, mid, rt, &[JValue::Object(&obj).as_jni(), JValue::Int(n as i32).as_jni(), third.as_jni()]) }
+                .map_err(|e| e.to_string())?;
+            match take_exception(env, "java.lang.reflect.Array.set") {
+                Some(e) => Err(e),
+                None => Ok(()),
+            }
+        };
+        match comp.as_str() {
+            "byte[]" => call(env, "setByte", ReturnType::Primitive(Primitive::Void), "(Ljava/lang/Object;IB)V", JValue::Byte(num("byte")? as i8)),
+            "short[]" => call(env, "setShort", ReturnType::Primitive(Primitive::Void), "(Ljava/lang/Object;IS)V", JValue::Short(num("short")? as i16)),
+            "int[]" => call(env, "setInt", ReturnType::Primitive(Primitive::Void), "(Ljava/lang/Object;II)V", JValue::Int(num("int")? as i32)),
+            "long[]" => call(env, "setLong", ReturnType::Primitive(Primitive::Void), "(Ljava/lang/Object;IJ)V", JValue::Long(num("long")? as i64)),
+            "float[]" => call(env, "setFloat", ReturnType::Primitive(Primitive::Void), "(Ljava/lang/Object;IF)V", JValue::Float(num("float")? as f32)),
+            "double[]" => call(env, "setDouble", ReturnType::Primitive(Primitive::Void), "(Ljava/lang/Object;ID)V", JValue::Double(num("double")?)),
+            "char[]" => call(env, "setChar", ReturnType::Primitive(Primitive::Void), "(Ljava/lang/Object;IC)V", JValue::Char(num("char")? as u16)),
+            "boolean[]" => call(env, "setBoolean", ReturnType::Primitive(Primitive::Void), "(Ljava/lang/Object;IZ)V", JValue::Bool(matches!(val, Value::Bool(true)) as u8)),
+            _ => {
+                let elem = to_java(env, val)?;
+                call(env, "set", ReturnType::Primitive(Primitive::Void), "(Ljava/lang/Object;ILjava/lang/Object;)V", JValue::Object(&elem))
+            }
+        }
+    })
+}
+
 /// 判断两个 Java 引用是否指向同一个对象（bsh 的 `==` 语义）。
 pub fn same_object(env: &JNIEnv, a: &GlobalRef, b: &GlobalRef) -> bool {
     env.is_same_object(a.as_obj(), b.as_obj()).unwrap_or(false)
@@ -2079,7 +3007,7 @@ fn set_field_inner(
             JValue::Object(&field),
             JValue::Object(&val),
         ],
-        &format!("write field {name}"),
+        Ctx::Pair("write field ", name),
     )?;
     Ok(())
 }
@@ -2111,7 +3039,7 @@ fn set_static_field_inner(
             JValue::Object(&field),
             JValue::Object(&val),
         ],
-        &format!("write static field {class}.{name}"),
+        Ctx::Quad("write static field ", class, ".", name),
     )?;
     Ok(())
 }
@@ -2135,6 +3063,11 @@ fn to_string_value_inner(env: &mut JNIEnv, target: &Value) -> Result<String, Str
 }
 
 pub fn is_class(env: &mut JNIEnv, name: &str) -> bool {
+    // JNI 能直接找到的类名不必再跨桥问 Kotlin：热循环里每次静态调用前都会走到这里。
+    // 数组名、基本类型名、嵌套类的点分写法等 JNI 找不到的，仍交给 Kotlin 判断。
+    if class_ref(env, name).is_some() {
+        return true;
+    }
     scoped(env, 4, |env| is_class_inner(env, name)).unwrap_or(false)
 }
 
@@ -2149,20 +3082,15 @@ fn is_class_inner(env: &mut JNIEnv, name: &str) -> Result<bool, String> {
     )
 }
 
-/// 判断某个 Java 类是否有匹配实参的静态方法。
-pub fn has_static_method(env: &mut JNIEnv, class: &str, method: &str, args: &[Value]) -> bool {
-    scoped(env, 8, |env| has_static_method_inner(env, class, method, args)).unwrap_or(false)
-}
-
-fn has_static_method_inner(
+/// 用已经转换好的实参数组判断静态方法是否存在。
+fn has_static_method_with_args(
     env: &mut JNIEnv,
     class: &str,
     method: &str,
-    args: &[Value],
+    arr: &JObject,
 ) -> Result<bool, String> {
     let cls = new_string(env, class)?;
     let name = new_string(env, method)?;
-    let arr = args_array(env, args)?;
     call_bridge_bool(
         env,
         "hasStaticMethod",
@@ -2170,15 +3098,157 @@ fn has_static_method_inner(
         &[
             JValue::Object(&cls),
             JValue::Object(&name),
-            JValue::Object(&arr),
+            JValue::Object(arr),
         ],
         "hasStaticMethod",
     )
 }
 
+/// 有该静态方法就调用并返回 `Some(结果)`；`None` 表示没有这个静态方法。
+///
+/// 存在性检查和真正的调用共用同一份已转换的实参，
+/// 不再把实参完整地 `to_java` 两遍。
+pub fn call_static_if_present(
+    env: &mut JNIEnv,
+    class: &str,
+    method: &str,
+    args: &[Value],
+) -> Option<Result<Value, String>> {
+    if is_builtin_target(class) {
+        if let Some(v) = builtin_static(class, method, args) {
+            return Some(Ok(v));
+        }
+    }
+    if class == "java.lang.reflect.Array" {
+        if let Some(r) = array_reflect(method, args) {
+            return Some(r);
+        }
+    }
+    match scoped(env, 16, |env| call_static_if_present_inner(env, class, method, args)) {
+        Ok(Some(v)) => Some(Ok(v)),
+        Ok(None) => None,
+        Err(e) => Some(Err(e)),
+    }
+}
+
+fn call_static_if_present_inner(
+    env: &mut JNIEnv,
+    class: &str,
+    method: &str,
+    args: &[Value],
+) -> Result<Option<Value>, String> {
+    let arr = args_array(env, args)?;
+    if !has_static_method_with_args(env, class, method, &arr)? {
+        return Ok(None);
+    }
+    let cls = new_string(env, class)?;
+    let name = new_string(env, method)?;
+    let ret = call_bridge_ret(
+        env,
+        "callStaticRet",
+        SIG_STATIC_RET,
+        &[
+            JValue::Object(&cls),
+            JValue::Object(&name),
+            JValue::Object(&arr),
+        ],
+        Ctx::Quad("invoke static method ", class, ".", method),
+    )?;
+    sync_args_back(env, &arr, args, method)?;
+    let (kind, ret) = ret;
+    Ok(Some(from_java_kind(env, kind, ret)?))
+}
+
 /// 判断某个 Java 类是否存在某个方法（用于 getMethod 校验）。
 pub fn has_method(env: &mut JNIEnv, class: &str, method: &str) -> bool {
-    scoped(env, 4, |env| has_method_inner(env, class, method)).unwrap_or(false)
+    let Some(c) = cache(env) else {
+        return false;
+    };
+    if let Some(cached) = fact(&c, &format!("{class}\u{1}{method}")) {
+        return cached;
+    }
+    let r = scoped(env, 4, |env| has_method_inner(env, class, method)).unwrap_or(false);
+    remember(&c, &format!("{class}\u{1}{method}"), r);
+    r
+}
+
+/// 读缓存的事实；缓存或锁不可用时返回 `None`。
+fn fact(c: &Cache, key: &str) -> Option<bool> {
+    c.facts.lock().ok()?.get(key).copied()
+}
+
+fn remember(c: &Cache, key: &str, v: bool) {
+    if let Ok(mut facts) = c.facts.lock() {
+        facts.insert(key.to_string(), v);
+    }
+}
+
+/// 把脚本里的类型名转成 `FindClass` 接受的形式。
+///
+/// `FindClass` 遇到格式不合法的类名（如 `int[]`）不是抛异常，而是直接 abort 整个进程，
+/// 所以转换不了的一律返回 `None`，由调用方改走 Kotlin 判断。
+fn jni_class_name(name: &str) -> Option<String> {
+    const OK: fn(char) -> bool = |ch: char| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '/' | '_' | '$');
+    // `[Ljava/lang/String;` / `[[B` 形式的描述符。
+    if name.starts_with('[') {
+        let valid = name.ends_with(';')
+            && name.chars().all(|c| OK(c) || c == ';' || c == '[');
+        return valid.then(|| name.replace('.', "/"));
+    }
+    let (mut base, mut dims) = (name, 0usize);
+    while let Some(rest) = base.strip_suffix("[]") {
+        base = rest;
+        dims += 1;
+    }
+    if base.is_empty() || dims > 255 {
+        return None;
+    }
+    let body = match base {
+        "boolean" => "Z".to_string(),
+        "byte" => "B".to_string(),
+        "char" => "C".to_string(),
+        "short" => "S".to_string(),
+        "int" => "I".to_string(),
+        "long" => "J".to_string(),
+        "float" => "F".to_string(),
+        "double" => "D".to_string(),
+        _ => {
+            if !base.chars().all(OK) {
+                return None;
+            }
+            // `FindClass` 只接受 `package/Class` 和 `[Lpackage/Class;` 两种写法，
+            // 不带 `[` 的 `L...;` 描述符会被 CheckJNI 判为非法类名并 abort。
+            if dims == 0 {
+                base.replace('.', "/")
+            } else {
+                format!("L{};", base.replace('.', "/"))
+            }
+        }
+    };
+    // 裸基本类型名（`int`）不是 `FindClass` 能接受的写法。
+    if dims == 0 && body.len() == 1 {
+        return None;
+    }
+    Some(format!("{}{}", "[".repeat(dims), body))
+}
+
+/// 取类名的全局类引用（带缓存）；找不到时返回 `None`，异常已清。
+fn class_ref(env: &mut JNIEnv, name: &str) -> Option<GlobalRef> {
+    let c = cache(env)?;
+    if let Some(hit) = c.classes.lock().ok()?.get(name) {
+        return hit.clone();
+    }
+    let found = match jni_class_name(name).and_then(|jni| env.find_class(&jni).ok()) {
+        Some(local) => env.new_global_ref(&local).ok(),
+        None => {
+            let _ = env.exception_clear();
+            None
+        }
+    };
+    if let Ok(mut classes) = c.classes.lock() {
+        classes.insert(name.to_string(), found.clone());
+    }
+    found
 }
 
 fn has_method_inner(env: &mut JNIEnv, class: &str, method: &str) -> Result<bool, String> {
@@ -2197,7 +3267,15 @@ fn has_method_inner(env: &mut JNIEnv, class: &str, method: &str) -> Result<bool,
 
 /// 判断某个 Java 类型是否是接口。
 pub fn is_interface(env: &mut JNIEnv, class: &str) -> bool {
-    scoped(env, 4, |env| is_interface_inner(env, class)).unwrap_or(false)
+    let Some(c) = cache(env) else {
+        return false;
+    };
+    if let Some(cached) = fact(&c, class) {
+        return cached;
+    }
+    let r = scoped(env, 4, |env| is_interface_inner(env, class)).unwrap_or(false);
+    remember(&c, class, r);
+    r
 }
 
 fn is_interface_inner(env: &mut JNIEnv, class: &str) -> Result<bool, String> {
@@ -2279,14 +3357,57 @@ pub fn class_object(env: &mut JNIEnv, class: &str) -> Result<Value, String> {
 /// 因此返回 `None`：这类值只可能被脚本自己访问，而脚本执行本身由会话闸门串行化，
 /// 互斥已经成立。
 pub fn lock_monitor(env: &mut JNIEnv, v: &Value) -> Result<Option<GlobalRef>, String> {
+    scoped(env, 8, |env| lock_monitor_inner(env, v))
+}
+
+fn lock_monitor_inner(env: &mut JNIEnv, v: &Value) -> Result<Option<GlobalRef>, String> {
     match v {
-        Value::Obj(g) => Ok(Some(g.clone())),
+        Value::Obj(g) => Ok(Some(GlobalRef::clone(g))),
         Value::ClassRef(name) if !name.starts_with('@') => match class_object_inner(env, name) {
-            Ok(Value::Obj(g)) => Ok(Some(g)),
+            Ok(Value::Obj(g)) => Ok(Some(GlobalRef::clone(&g))),
             _ => Ok(None),
         },
         _ => Ok(None),
     }
+}
+
+/// 进入对象的 JVM 监视器，等待期间不占会话闸门。
+///
+/// 调用方此时握着闸门；若直接 `MonitorEnter`，一旦别的线程正持有这把锁并在块内
+/// 阻塞调用（期间已让出闸门），本线程就会握着闸门卡在监视器上，对方醒来后
+/// 永远等不到闸门。所以让出闸门 → 等监视器 → 取回闸门（与阻塞调用的让出方式
+/// 一致，由宿主 `NativeBsh.releaseGate` / `reacquireGate` 完成）。
+/// 监视器必须由本线程进入和退出（JNI 的配对要求），因此不能交给宿主代为加锁。
+/// 返回 `Err` 只表示进入监视器失败；闸门取回失败不作为错误——此时监视器已经进入，
+/// 若在此返回错误，调用方会跳过配对的退出，把锁永久留给别的线程等不到的状态。
+pub fn enter_monitor(env: &mut JNIEnv, obj: &JObject) -> Result<(), String> {
+    scoped(env, 4, |env| enter_monitor_inner(env, obj))
+}
+
+fn enter_monitor_inner(env: &mut JNIEnv, obj: &JObject) -> Result<(), String> {
+    let cls = env
+        .find_class("me/lengyu/rbsh/engine/NativeBsh")
+        .map_err(|e| e.to_string())?;
+    // `NativeBsh` 是 Kotlin object，闸门方法是单例上的实例方法，不是静态方法。
+    let host = env
+        .get_static_field(&cls, "INSTANCE", "Lme/lengyu/rbsh/engine/NativeBsh;")
+        .map_err(|e| e.to_string())?
+        .l()
+        .map_err(|e| e.to_string())?;
+    let hold = match env.call_method(&host, "releaseGate", "()I", &[]) {
+        Ok(JValueOwned::Int(h)) => h,
+        Ok(_) => 0,
+        // 没让出就按原样进入，行为与改造前一致。
+        Err(e) => {
+            let _ = take_exception_quiet(env, "releaseGate");
+            let _ = e;
+            return monitor(env, obj, true);
+        }
+    };
+    let entered = monitor(env, obj, true);
+    let _ = env.call_method(&host, "reacquireGate", "(I)V", &[JValue::Int(hold)]);
+    let _ = take_exception_quiet(env, "reacquireGate");
+    entered
 }
 
 /// 进入 / 退出对象的 JVM 监视器。
@@ -2320,7 +3441,7 @@ fn class_object_inner(env: &mut JNIEnv, class: &str) -> Result<Value, String> {
         "classObject",
         SIG_CLASS_OBJECT,
         &[JValue::Object(&name)],
-        &format!("get the Class object of {class}"),
+        Ctx::Pair("get the Class object of ", class),
     )?;
     from_java_inner(env, ret)
 }
@@ -2351,7 +3472,7 @@ fn make_proxy_inner(
             JValue::Long(id),
             JValue::Object(&name),
         ],
-        &format!("create a proxy for {class}"),
+        Ctx::Pair("create a proxy for ", class),
     )?;
     from_java_inner(env, ret)
 }
@@ -2400,7 +3521,7 @@ fn make_subclass_inner(
             JValue::Long(token),
             JValue::Object(&arg_arr),
         ],
-        &format!("create a subclass of {parent}"),
+        Ctx::Pair("create a subclass of ", parent),
     )?;
     from_java_inner(env, ret)
 }
@@ -2427,6 +3548,14 @@ fn is_instance_inner(env: &mut JNIEnv, v: &Value, class: &str) -> Result<bool, S
     let obj = to_java(env, v)?;
     if obj.is_null() {
         return Ok(false);
+    }
+    // 热路径：类引用已缓存时直接走 JNI IsInstanceOf，
+    // 省掉 find_class + 两次建字符串 + Kotlin 侧的 Class.forName。
+    if let Some(cls) = class_ref(env, class) {
+        if let Ok(b) = env.is_instance_of(&obj, &cls) {
+            return Ok(b);
+        }
+        let _ = env.exception_clear();
     }
     let cls = new_string(env, class)?;
     let bridge = env.find_class(BRIDGE).map_err(|e| e.to_string())?;
@@ -2661,9 +3790,20 @@ fn generic_field_inner(env: &mut JNIEnv, class: &str, name: &str) -> Result<Opti
 
 /// `to.isAssignableFrom(from)`；无法解析时返回 None。
 pub fn is_assignable(env: &mut JNIEnv, from: &str, to: &str) -> Option<bool> {
-    scoped(env, 4, |env| is_assignable_inner(env, from, to))
+    let Some(c) = cache(env) else {
+        return None;
+    };
+    let key = format!("{from}\u{1}{to}");
+    if let Some(cached) = fact(&c, &key) {
+        return Some(cached);
+    }
+    let r = scoped(env, 4, |env| is_assignable_inner(env, from, to))
         .ok()
-        .flatten()
+        .flatten();
+    if let Some(v) = r {
+        remember(&c, &key, v);
+    }
+    r
 }
 
 fn is_assignable_inner(env: &mut JNIEnv, from: &str, to: &str) -> Result<Option<bool>, String> {

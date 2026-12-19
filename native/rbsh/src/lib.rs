@@ -19,7 +19,9 @@ mod parser;
 mod typecheck;
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::{Mutex, OnceLock};
 
 use jni::objects::{JObject, JObjectArray, JString, JValue};
 use jni::sys::{jboolean, jint, jlong, jobject, JNI_FALSE, JNI_TRUE};
@@ -37,6 +39,77 @@ const RET_BAD_HANDLE: jint = 1;
 const RET_ERROR: jint = 2;
 const RET_PANIC: jint = 3;
 
+/// 尚未被 `nativeDestroy` 摘牌的会话句柄。
+///
+/// 所有原生入口都在宿主闸门内执行，摘牌（`nativeDestroy` 开头）与入口的登记因此是串行的：
+/// 摘牌之后进来的旧句柄一律被拒绝，不会再解引用 `Session`。
+fn live_sessions() -> &'static Mutex<HashSet<i64>> {
+    static LIVE: OnceLock<Mutex<HashSet<i64>>> = OnceLock::new();
+    LIVE.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn session_alive(handle: i64) -> bool {
+    live_sessions()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&handle)
+}
+
+/// JNI 入口的会话守卫。
+///
+/// 进入时校验句柄仍活跃、登记「进行中的入口」、把当前线程的会话切到该句柄；
+/// 退出时把当前线程的会话恢复成进入前的值，并在会话已销毁且自己是最后一个入口时
+/// 释放会话内存。
+///
+/// 有了它，`nativeDestroy` 遇到仍在执行的线程时只需标记销毁、推迟释放：
+/// 被唤醒的线程回到原生侧时会话依然有效，脚本在下一条语句 / 调用处停止。
+struct SessionGuard {
+    handle: i64,
+    prev: i64,
+}
+
+impl SessionGuard {
+    /// 句柄已销毁（或从未存在）时返回 `None`，调用方不得再触碰该句柄。
+    fn enter(handle: i64) -> Option<SessionGuard> {
+        if !session_alive(handle) {
+            return None;
+        }
+        let session = unsafe { &mut *(handle as *mut Session) };
+        session.entry_entered();
+        let prev = java::current_session();
+        java::set_current_session(handle);
+        Some(SessionGuard { handle, prev })
+    }
+
+    fn session(&mut self) -> &mut Session {
+        unsafe { &mut *(self.handle as *mut Session) }
+    }
+}
+
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        java::set_current_session(self.prev);
+        if self.session().entry_left() {
+            // 会话马上要整棵释放，先摘掉线程登记：释放 lambda 代理触发的钩子只会空操作。
+            interp::clear_current_session_ptr();
+            drop(unsafe { Box::from_raw(self.handle as *mut Session) });
+        }
+    }
+}
+
+/// 销毁会话时没有线程还在执行该会话的脚本，也没有挂起帧：立即释放。
+/// 否则只标记，内存由最后一个退出的 [`SessionGuard`] 释放。
+///
+/// 两种情况都必须在摘牌之后调用（见 [`live_sessions`]）。
+unsafe fn destroy_session(handle: i64) {
+    let session = unsafe { &mut *(handle as *mut Session) };
+    session.mark_destroyed();
+    if !session.has_active_entries() {
+        interp::clear_current_session_ptr();
+        drop(unsafe { Box::from_raw(handle as *mut Session) });
+    }
+}
+
 /// 把脚本错误抛给宿主。消息里的 `at 帧` 行经 `JavaBridge.scriptException`
 /// 转成真实的 `StackTraceElement`，让 Java / logcat 的栈顶是脚本函数。
 fn throw_script_error(env: &mut JNIEnv, msg: String) {
@@ -44,9 +117,9 @@ fn throw_script_error(env: &mut JNIEnv, msg: String) {
         env,
         "me.lengyu.rbsh.engine.JavaBridge",
         "scriptException",
-        &[interp::Value::Str(msg.clone())],
+        &[interp::Value::Str(msg.clone().into())],
     ) {
-        if let Ok(local) = env.new_local_ref(&g) {
+        if let Ok(local) = env.new_local_ref(&*g) {
             let th = jni::objects::JThrowable::from(local);
             if env.throw(th).is_ok() {
                 return;
@@ -127,7 +200,12 @@ pub extern "system" fn Java_me_lengyu_rbsh_engine_NativeBsh_nativeCreate(
             .new_global_ref(&host)
             .map_err(|e| format!("failed to retain the host callback: {e}"))?;
         let session = Box::new(Session::new(global));
-        Ok(Box::into_raw(session) as jlong)
+        let handle = Box::into_raw(session) as jlong;
+        live_sessions()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(handle);
+        Ok(handle)
     }));
     // 报告路径本身也不能把 panic 抛出 FFI 边界：上面的 catch_unwind 已经用掉，
     // 宿主回调 / Log 调用一旦 panic 就会直接 abort。
@@ -175,8 +253,11 @@ pub extern "system" fn Java_me_lengyu_rbsh_engine_NativeBsh_nativeEval(
     };
     let path = read_opt_string(&mut env, &path).map(std::path::PathBuf::from);
     let root = read_opt_string(&mut env, &root).map(std::path::PathBuf::from);
-    let session = unsafe { &mut *(handle as *mut Session) };
-    java::set_current_session(handle);
+    let Some(mut guard) = SessionGuard::enter(handle) else {
+        return RET_BAD_HANDLE;
+    };
+    let session = guard.session();
+    let _session_ptr = interp::set_current_session(session);
 
     let outcome = catch_unwind(AssertUnwindSafe(|| session.run_file(&mut env, &source, path, root)));
     match outcome {
@@ -196,6 +277,7 @@ pub extern "system" fn Java_me_lengyu_rbsh_engine_NativeBsh_nativeEval(
             RET_ERROR
         }
         Err(_) => {
+            session.reset_after_panic();
             java::host_call(&mut env, session.host(), "onError", "internal interpreter error (panic)");
             java::clear_pending(&mut env);
             RET_PANIC
@@ -215,20 +297,12 @@ pub extern "system" fn Java_me_lengyu_rbsh_engine_NativeBsh_nativeLambdaCall(
     if handle == 0 {
         return std::ptr::null_mut();
     }
-    java::set_current_session(handle);
+    let Some(mut guard) = SessionGuard::enter(handle) else {
+        return std::ptr::null_mut();
+    };
     let outcome = catch_unwind(AssertUnwindSafe(|| -> Result<jobject, String> {
-        let mut vals: Vec<interp::Value> = Vec::new();
-        if !args.is_null() {
-            let len = env.get_array_length(&args).map_err(|e| e.to_string())?;
-            vals.reserve(len as usize);
-            for i in 0..len {
-                let el = env
-                    .get_object_array_element(&args, i)
-                    .map_err(|e| e.to_string())?;
-                vals.push(java::from_java(&mut env, el)?);
-            }
-        }
-        let session = unsafe { &mut *(handle as *mut Session) };
+        let vals = read_args(&mut env, &args)?;
+        let session = guard.session();
         // 负 id 表示方法引用，非负 id 表示脚本 lambda
         let result = if lambda_id < 0 {
             session.call_method_ref_by_id(&mut env, lambda_id, &vals)?
@@ -253,6 +327,7 @@ pub extern "system" fn Java_me_lengyu_rbsh_engine_NativeBsh_nativeLambdaCall(
             std::ptr::null_mut()
         }
         Err(_) => {
+            guard.session().reset_after_panic();
             let _ = env.throw_new(
                 "java/lang/RuntimeException",
                 "internal error in lambda callback (panic)",
@@ -274,24 +349,16 @@ pub extern "system" fn Java_me_lengyu_rbsh_engine_NativeBsh_nativeScriptCall(
     if handle == 0 {
         return std::ptr::null_mut();
     }
-    java::set_current_session(handle);
+    let Some(mut guard) = SessionGuard::enter(handle) else {
+        return std::ptr::null_mut();
+    };
     let outcome = catch_unwind(AssertUnwindSafe(|| -> Result<jobject, String> {
         let name = env
             .get_string(&method)
             .map(String::from)
             .map_err(|e| e.to_string())?;
-        let mut vals: Vec<interp::Value> = Vec::new();
-        if !args.is_null() {
-            let len = env.get_array_length(&args).map_err(|e| e.to_string())?;
-            vals.reserve(len as usize);
-            for i in 0..len {
-                let el = env
-                    .get_object_array_element(&args, i)
-                    .map_err(|e| e.to_string())?;
-                vals.push(java::from_java(&mut env, el)?);
-            }
-        }
-        let session = unsafe { &mut *(handle as *mut Session) };
+        let vals = read_args(&mut env, &args)?;
+        let session = guard.session();
         let result = session.call_script_obj_by_id(&mut env, script_id, &name, &vals)?;
         let obj = java::to_java(&mut env, &result)?;
         let local = env.new_local_ref(&obj).map_err(|e| e.to_string())?;
@@ -308,6 +375,7 @@ pub extern "system" fn Java_me_lengyu_rbsh_engine_NativeBsh_nativeScriptCall(
             std::ptr::null_mut()
         }
         Err(_) => {
+            guard.session().reset_after_panic();
             let _ = env.throw_new(
                 "java/lang/RuntimeException",
                 "internal error in script object callback (panic)",
@@ -330,7 +398,9 @@ pub extern "system" fn Java_me_lengyu_rbsh_engine_NativeBsh_nativeSubclassCall(
     if handle == 0 || token == 0 {
         return std::ptr::null_mut();
     }
-    java::set_current_session(handle);
+    let Some(mut guard) = SessionGuard::enter(handle) else {
+        return std::ptr::null_mut();
+    };
     let outcome = catch_unwind(AssertUnwindSafe(|| -> Result<jobject, String> {
         let name = env
             .get_string(&method)
@@ -341,18 +411,8 @@ pub extern "system" fn Java_me_lengyu_rbsh_engine_NativeBsh_nativeSubclassCall(
         let lambda_id = java::subclass_method(token, handle, &name).ok_or_else(|| {
             format!("the anonymous class instance is no longer attached (method {name})")
         })?;
-        let mut vals: Vec<interp::Value> = Vec::new();
-        if !args.is_null() {
-            let len = env.get_array_length(&args).map_err(|e| e.to_string())?;
-            vals.reserve(len as usize);
-            for i in 0..len {
-                let el = env
-                    .get_object_array_element(&args, i)
-                    .map_err(|e| e.to_string())?;
-                vals.push(java::from_java(&mut env, el)?);
-            }
-        }
-        let session = unsafe { &mut *(handle as *mut Session) };
+        let vals = read_args(&mut env, &args)?;
+        let session = guard.session();
         // 闭包的 `this_obj` 已指向脚本实例（带 java_handle），这里不用 `_self`。
         let result = session.call_lambda_by_id(&mut env, lambda_id, &vals)?;
         let obj = java::to_java(&mut env, &result)?;
@@ -370,6 +430,7 @@ pub extern "system" fn Java_me_lengyu_rbsh_engine_NativeBsh_nativeSubclassCall(
             std::ptr::null_mut()
         }
         Err(_) => {
+            guard.session().reset_after_panic();
             let _ = env.throw_new(
                 "java/lang/RuntimeException",
                 "internal error in subclass callback (panic)",
@@ -390,28 +451,57 @@ pub extern "system" fn Java_me_lengyu_rbsh_engine_NativeBsh_nativeSetGlobal(
     if handle == 0 {
         return RET_BAD_HANDLE;
     }
+    let Some(mut guard) = SessionGuard::enter(handle) else {
+        return RET_BAD_HANDLE;
+    };
     let name = match env.get_string(&name) {
         Ok(s) => String::from(s),
         Err(_) => return RET_ERROR,
     };
-    java::set_current_session(handle);
     let outcome = catch_unwind(AssertUnwindSafe(|| -> Result<(), String> {
         let v = java::from_java(&mut env, value)?;
-        let session = unsafe { &mut *(handle as *mut Session) };
+        let session = guard.session();
         session.set_global(&name, v);
         Ok(())
     }));
     match outcome {
         Ok(Ok(())) => RET_OK,
-        Ok(Err(_)) => {
-            java::clear_pending(&mut env);
+        Ok(Err(msg)) => {
+            report_entry_error(&mut env, handle, &format!("setGlobal(\"{name}\") failed: {msg}"));
             RET_ERROR
         }
         Err(_) => {
-            java::clear_pending(&mut env);
+            report_entry_error(&mut env, handle, "internal interpreter error (panic) in setGlobal");
             RET_PANIC
         }
     }
+}
+
+/// `setGlobal` / `defineFunction` 没有自己的返回值通道：失败原因既要回报宿主
+/// （`onError`），也要写 logcat，不能只剩一个非 0 返回码。
+fn report_entry_error(env: &mut JNIEnv, handle: jlong, msg: &str) {
+    // 守卫仍在调用方的作用域里活着，会话内存这里可以安全借用。
+    let session = unsafe { &*(handle as *mut Session) };
+    java::host_call(env, session.host(), "onError", msg);
+    java::clear_pending(env);
+    log_error(env, msg);
+}
+
+/// 把 Java 侧传来的 `Object[]` 实参逐个转成脚本值；`args` 为 null 时得到空数组。
+fn read_args(env: &mut JNIEnv, args: &JObjectArray) -> Result<Vec<interp::Value>, String> {
+    let mut vals: Vec<interp::Value> = Vec::new();
+    if args.is_null() {
+        return Ok(vals);
+    }
+    let len = env.get_array_length(args).map_err(|e| e.to_string())?;
+    vals.reserve(len as usize);
+    for i in 0..len {
+        let el = env
+            .get_object_array_element(args, i)
+            .map_err(|e| e.to_string())?;
+        vals.push(java::from_java(env, el)?);
+    }
+    Ok(vals)
 }
 
 #[no_mangle]
@@ -426,6 +516,9 @@ pub extern "system" fn Java_me_lengyu_rbsh_engine_NativeBsh_nativeDefineFunction
     if handle == 0 {
         return RET_BAD_HANDLE;
     }
+    let Some(mut guard) = SessionGuard::enter(handle) else {
+        return RET_BAD_HANDLE;
+    };
     let name = match env.get_string(&name) {
         Ok(s) => String::from(s),
         Err(_) => return RET_ERROR,
@@ -434,22 +527,29 @@ pub extern "system" fn Java_me_lengyu_rbsh_engine_NativeBsh_nativeDefineFunction
         Ok(s) => String::from(s),
         Err(_) => return RET_ERROR,
     };
-    java::set_current_session(handle);
     let outcome = catch_unwind(AssertUnwindSafe(|| -> Result<(), String> {
         // `from_java` 会持有 receiver 的全局引用，随会话一起存活到 nativeDestroy
         let v = java::from_java(&mut env, receiver)?;
-        let session = unsafe { &mut *(handle as *mut Session) };
-        session.define_host_func(name, v, method);
+        let session = guard.session();
+        session.define_host_func(name.clone(), v, method);
         Ok(())
     }));
     match outcome {
         Ok(Ok(())) => RET_OK,
-        Ok(Err(_)) => {
-            java::clear_pending(&mut env);
+        Ok(Err(msg)) => {
+            report_entry_error(
+                &mut env,
+                handle,
+                &format!("defineFunction(\"{name}\") failed: {msg}"),
+            );
             RET_ERROR
         }
         Err(_) => {
-            java::clear_pending(&mut env);
+            report_entry_error(
+                &mut env,
+                handle,
+                "internal interpreter error (panic) in defineFunction",
+            );
             RET_PANIC
         }
     }
@@ -465,11 +565,14 @@ pub extern "system" fn Java_me_lengyu_rbsh_engine_NativeBsh_nativeHasFunction(
     if handle == 0 {
         return JNI_FALSE;
     }
+    let Some(mut _guard) = SessionGuard::enter(handle) else {
+        return JNI_FALSE;
+    };
     let name = match env.get_string(&name) {
         Ok(s) => String::from(s),
         Err(_) => return JNI_FALSE,
     };
-    let session = unsafe { &mut *(handle as *mut Session) };
+    let session = _guard.session();
     if session.has_function(&name) {
         JNI_TRUE
     } else {
@@ -488,24 +591,16 @@ pub extern "system" fn Java_me_lengyu_rbsh_engine_NativeBsh_nativeCallFunction(
     if handle == 0 {
         return std::ptr::null_mut();
     }
-    java::set_current_session(handle);
+    let Some(mut guard) = SessionGuard::enter(handle) else {
+        return std::ptr::null_mut();
+    };
     let outcome = catch_unwind(AssertUnwindSafe(|| -> Result<jobject, String> {
         let name = env
             .get_string(&name)
             .map(String::from)
             .map_err(|e| e.to_string())?;
-        let mut vals: Vec<interp::Value> = Vec::new();
-        if !args.is_null() {
-            let len = env.get_array_length(&args).map_err(|e| e.to_string())?;
-            vals.reserve(len as usize);
-            for i in 0..len {
-                let el = env
-                    .get_object_array_element(&args, i)
-                    .map_err(|e| e.to_string())?;
-                vals.push(java::from_java(&mut env, el)?);
-            }
-        }
-        let session = unsafe { &mut *(handle as *mut Session) };
+        let vals = read_args(&mut env, &args)?;
+        let session = guard.session();
         let result = session.call_function(&mut env, &name, &vals)?;
         let obj = java::to_java(&mut env, &result)?;
         let local = env.new_local_ref(&obj).map_err(|e| e.to_string())?;
@@ -524,6 +619,7 @@ pub extern "system" fn Java_me_lengyu_rbsh_engine_NativeBsh_nativeCallFunction(
             std::ptr::null_mut()
         }
         Err(_) => {
+            guard.session().reset_after_panic();
             let _ = env.throw_new("java/lang/RuntimeException", "internal error in function call (panic)");
             std::ptr::null_mut()
         }
@@ -539,14 +635,19 @@ pub extern "system" fn Java_me_lengyu_rbsh_engine_NativeBsh_nativeDestroy(
     if handle == 0 {
         return;
     }
+    // 先摘牌：之后的任何入口都会被 SessionGuard 拒绝，不会踩到正在释放的会话。
+    live_sessions()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&handle);
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        // 先摘掉该会话的脚本实例 / 方法引用注册表，再释放会话本身
+        // 先摘掉该会话的脚本实例 / 方法引用注册表
         java::clear_session_registries(handle);
         // 销毁后不会再 resume：本线程还挂着的、属于该会话的帧必须丢掉，
         // 否则帧里的 Rc（脚本对象、数组）会一直活到线程退出。
-        // 挂起栈是线程局部的，别的线程上的帧随其线程结束自然释放。
+        // 其他线程上的帧由其线程在 nativeResume 里自行丢弃。
         SUSPENDED.with(|s| s.borrow_mut().retain(|f| f.session != handle));
-        drop(unsafe { Box::from_raw(handle as *mut Session) });
+        unsafe { destroy_session(handle) };
     }));
 }
 
@@ -566,6 +667,11 @@ pub extern "system" fn Java_me_lengyu_rbsh_engine_NativeBsh_nativeSuspend(
     if handle == 0 {
         // 没有会话可挂起，也无需 nativeResume 配合
         return JNI_TRUE;
+    }
+    if !session_alive(handle) {
+        // 会话已销毁：句柄可能已释放，不能碰；也不放行闸门，
+        // 让调用方保持原状（与摘帧失败同一约定）。
+        return JNI_FALSE;
     }
     let outcome = catch_unwind(AssertUnwindSafe(|| {
         let session = unsafe { &mut *(handle as *mut Session) };
@@ -589,23 +695,34 @@ pub extern "system" fn Java_me_lengyu_rbsh_engine_NativeBsh_nativeSuspend(
 /// 抢回会话闸门之后调用：把挂起时摘走的调用帧接回去。
 #[no_mangle]
 pub extern "system" fn Java_me_lengyu_rbsh_engine_NativeBsh_nativeResume(
-    _env: JNIEnv,
+    mut env: JNIEnv,
     _this: JObject,
 ) {
     let handle = java::current_session();
     if handle == 0 {
         return;
     }
-    // 只接回属于当前会话的帧：销毁后残留的旧帧不能塞进另一个会话
-    // （句柄不同，帧里的局部变量/this 对不上号）。
+    if !session_alive(handle) {
+        // 挂起期间宿主销毁了会话：丢掉本线程残留的帧。会话内存由仍在进行的
+        // 入口守卫保活到脚本返回，脚本在下一条语句处以 "session closed" 停止。
+        SUSPENDED.with(|s| s.borrow_mut().retain(|f| f.session != handle));
+        return;
+    }
+    // 只接回属于当前会话、且由当前线程挂起的帧：多个线程可以同时挂起在同一个
+    // 会话上（一个在 sleep、一个在等监视器），只按会话取会让先醒的线程接走别人的帧。
+    // 销毁后残留的旧帧也不能塞进另一个会话（句柄不同，帧里的局部变量/this 对不上号）。
+    let tid = std::thread::current().id();
     let frames = SUSPENDED.with(|s| {
         let mut stack = s.borrow_mut();
         stack
             .iter()
-            .rposition(|f| f.session == handle)
+            .rposition(|f| f.session == handle && f.thread == tid)
             .map(|i| stack.remove(i))
     });
     let Some(frames) = frames else {
+        // 没有配对的挂起帧却走到恢复：不静默吞掉，否则调用栈少了几帧却无任何线索
+        let msg = format!("interpreter resume: no suspended frames for session {handle}");
+        let _ = catch_unwind(AssertUnwindSafe(|| log_error(&mut env, &msg)));
         return;
     };
     let _ = catch_unwind(AssertUnwindSafe(|| {

@@ -1,7 +1,7 @@
 //! 语法分析：把 token 序列转换为 AST（BeanShell 常用语法子集）。
 
 use crate::ast::*;
-use crate::lexer::{tokenize, Tok, Token, P};
+use crate::lexer::{Tok, Token, P};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -9,14 +9,49 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 static ANON_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 pub fn parse(src: &str) -> Result<Vec<Stmt>, String> {
-    let tokens = tokenize(src)?;
-    let mut p = Parser { tokens, pos: 0 };
+    Ok(parse_with_lines(src)?.0)
+}
+
+/// 解析脚本，同时返回每个顶层语句首个 token 所在的行号（与语句一一对应）。
+///
+/// AST 节点本身不带位置；这里只给顶层语句记一份起始行，供类型检查错误和
+/// 顶层运行期错误定位。函数 / 方法体内的语句没有行号。
+pub fn parse_with_lines(
+    src: &str,
+) -> Result<(Vec<Stmt>, Vec<usize>, std::collections::HashMap<usize, Vec<usize>>), String> {
+    let (tokens, cols) = crate::lexer::tokenize_with_cols(src)?;
+    // 预先收集脚本里声明的类型名，供「`(foo) x` 是否为强转」判断使用；
+    // 强转判断先于类体解析发生，且 Java 允许先用后声明，所以只能整体预扫。
+    let class_names = tokens
+        .windows(2)
+        .filter(|w| {
+            matches!(&w[0].tok, Tok::Ident(k) if matches!(k.as_str(), "class" | "interface" | "enum"))
+                && matches!(&w[1].tok, Tok::Ident(_))
+        })
+        .filter_map(|w| match &w[1].tok {
+            Tok::Ident(n) => Some(n.clone()),
+            _ => None,
+        })
+        .collect();
+    let mut p = Parser {
+        tokens,
+        pos: 0,
+        depth: 0,
+        class_names,
+        cols,
+        block_lines: std::collections::HashMap::new(),
+        static_lines_tmp: Vec::new(),
+        paren_pairs: std::collections::HashMap::new(),
+    };
     let mut stmts = Vec::new();
+    let mut lines = Vec::new();
     while !p.at_end() {
+        lines.push(p.tokens[p.pos].line);
         stmts.push(p.parse_statement()?);
     }
     validate_sealed(&stmts)?;
-    Ok(stmts)
+    let block_lines = std::mem::take(&mut p.block_lines);
+    Ok((stmts, lines, block_lines))
 }
 
 fn simple_type_name(name: &str) -> &str {
@@ -144,7 +179,32 @@ fn validate_sealed(stmts: &[Stmt]) -> Result<(), String> {
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
+    /// 当前语句 / 表达式 / 类体的嵌套层数。
+    ///
+    /// 递归下降每层括号约占 7 个栈帧，Android 线程栈通常只有 1MB，
+    /// 不设上限时 `print((((…` 这类输入会直接栈溢出并带走整个宿主进程。
+    depth: usize,
+    /// 脚本里声明的类、接口、枚举的简单名（见 `parse`）。
+    class_names: std::collections::HashSet<String>,
+    /// `(` 的下标 → 配对 `)` 的下标（None 表示不配对）。见 `matching_paren`。
+    paren_pairs: std::collections::HashMap<usize, Option<usize>>,
+    /// 每个 token 首字符的列号（与 `tokens` 一一对应）。
+    cols: Vec<usize>,
+    /// `{ ... }` 语句列表的缓冲区地址 → 列表里每条语句的起始行。
+    ///
+    /// AST 节点不带位置，函数 / 方法 / lambda 体内的语句用这种方式记行号；
+    /// Vec 移动后缓冲区地址不变，所以执行期还能按地址查到。克隆出来的语句列表
+    /// 查不到，只是没有行号，不会报错。
+    block_lines: std::collections::HashMap<usize, Vec<usize>>,
+    /// 当前类体里各个 static 块的语句行号，类体解析完后按拼接地址登记。
+    static_lines_tmp: Vec<usize>,
 }
+
+/// 语句 / 类体的最大嵌套层数。
+const MAX_PARSE_DEPTH: usize = 256;
+/// 表达式的最大嵌套层数。一层括号要经过 assignment → ternary → binary → unary →
+/// postfix → primary 整条链，约 15–20 个栈帧，1MB 线程栈撑不到 256 层。
+const MAX_EXPR_DEPTH: usize = 128;
 
 const MODIFIERS: &[&str] = &[
     "public",
@@ -201,6 +261,22 @@ fn can_start_expr(t: &Tok) -> bool {
 }
 
 impl Parser {
+    fn enter(&mut self) -> Result<(), String> {
+        self.enter_limit(MAX_PARSE_DEPTH)
+    }
+
+    fn enter_limit(&mut self, limit: usize) -> Result<(), String> {
+        self.depth += 1;
+        if self.depth > limit {
+            return Err("expression nesting too deep".to_string());
+        }
+        Ok(())
+    }
+
+    fn leave(&mut self) {
+        self.depth -= 1;
+    }
+
     fn at_end(&self) -> bool {
         matches!(self.peek(), Tok::Eof)
     }
@@ -227,8 +303,13 @@ impl Parser {
             .unwrap_or_else(|| self.tokens.last().map(|t| t.line).unwrap_or(1))
     }
 
+    /// 解析错误的位置：`line` 是 token 所在行，`col` 是 token 首字符的列（从 1 起）。
     fn err(&self, msg: impl Into<String>) -> String {
-        format!("Parse error at line {}: {}", self.line(), msg.into())
+        let line = self.line();
+        match self.cols.get(self.pos) {
+            Some(col) => format!("Parse error at line {line} col {col}: {}", msg.into()),
+            None => format!("Parse error at line {line}: {}", msg.into()),
+        }
     }
 
     fn advance(&mut self) -> Tok {
@@ -626,6 +707,13 @@ impl Parser {
     }
 
     fn parse_statement(&mut self) -> Result<Stmt, String> {
+        self.enter()?;
+        let r = self.parse_statement_inner();
+        self.leave();
+        r
+    }
+
+    fn parse_statement_inner(&mut self) -> Result<Stmt, String> {
         if self.eat(P::Semi) {
             return Ok(Stmt::Block(Vec::new()));
         }
@@ -829,7 +917,13 @@ impl Parser {
             self.expect(P::Semi)?;
             return Ok(Stmt::Assert { cond, message });
         }
-        if self.is_ident("yield") {
+        // `yield` 是上下文关键字：`yield(1);` / `yield = 1;` 里的 yield 是普通名字。
+        // `yield (1);` 中间有空格时是 yield 语句（与 Java 一致）。
+        let yield_paren = match self.tokens.get(self.pos + 1) {
+            Some(t) => matches!(t.tok, Tok::P(P::LParen)) && !t.ws_before,
+            None => false,
+        };
+        if self.is_ident("yield") && !yield_paren && !self.next_is_assign() {
             self.pos += 1;
             let expr = if self.check(P::Semi) {
                 None
@@ -844,13 +938,24 @@ impl Parser {
             if self.is_decl_start() {
                 return self.parse_decl(true, tps);
             }
+            if self.looks_like_untyped_func() {
+                return self.parse_func(tps);
+            }
             return Err(self.err("expected method or field declaration after type parameters"));
         }
         if self.is_decl_start() {
-            return self.parse_decl(true, Vec::new());
+            let decl_start = self.pos;
+            match self.parse_decl(true, Vec::new()) {
+                Ok(s) => return Ok(s),
+                // `a < b && c > d;` 会被误判成泛型声明 `a<b && c> d`。
+                // 仅当解析以「泛型实参表没闭合」失败时才退回去按表达式语句解析，
+                // 其它声明错误照常上报，避免把真正的笔误吞成更费解的报错。
+                Err(e) if e.contains("unclosed generic argument list") => self.pos = decl_start,
+                Err(e) => return Err(e),
+            }
         }
         if self.looks_like_untyped_func() {
-            return self.parse_func();
+            return self.parse_func(Vec::new());
         }
 
         let expr = self.parse_expr()?;
@@ -1090,7 +1195,9 @@ impl Parser {
             let ty_start = self.pos;
             let mut elem_ty = self.parse_type()?;
             let name = self.expect_ident()?;
-            elem_ty.dims += self.skip_brackets() / 2;
+            let brackets = self.skip_brackets();
+            self.pos += brackets;
+            elem_ty.dims += brackets / 2;
             if self.check(P::Colon) {
                 self.expect(P::Colon)?;
                 let iter = self.parse_expr()?;
@@ -1255,6 +1362,7 @@ impl Parser {
         let ty = self.parse_type()?;
         let name = self.expect_ident()?;
         let name_dims = self.skip_brackets() / 2;
+        self.pos += name_dims * 2;
 
         // 方法定义（有返回类型）
         if self.check(P::LParen) {
@@ -1277,6 +1385,7 @@ impl Parser {
         while self.eat(P::Comma) {
             let n = self.expect_ident()?;
             let dims = self.skip_brackets() / 2;
+            self.pos += dims * 2;
             let init = if self.eat(P::Assign) {
                 Some(self.parse_assignment()?)
             } else {
@@ -1296,9 +1405,9 @@ impl Parser {
         Ok(Stmt::Decl(items))
     }
 
-    fn parse_func(&mut self) -> Result<Stmt, String> {
+    fn parse_func(&mut self, type_params: Vec<TypeParamDecl>) -> Result<Stmt, String> {
         let name = self.expect_ident()?;
-        self.parse_func_after_name(name, false, Vec::new(), None)
+        self.parse_func_after_name(name, false, type_params, None)
     }
 
     fn parse_func_after_name(
@@ -1311,29 +1420,40 @@ impl Parser {
         self.expect(P::LParen)?;
         let mut params = Vec::new();
         let mut varargs = false;
+        let mut varargs_at: Option<usize> = None;
         if !self.check(P::RParen) {
             loop {
-                if typed {
+                // 省略返回类型的方法里形参也可以带类型：`add(int a, int b) {}`。
+                let typed_param = typed
+                    || matches!(self.scan_type_from(self.pos), Some(e) if matches!(self.tok_at(e), Tok::Ident(_)));
+                if typed_param {
                     self.skip_annotations();
                     self.skip_modifiers();
                     let ty = self.parse_type()?;
                     if self.eat(P::Ellipsis) {
                         varargs = true;
+                        varargs_at = Some(params.len());
                     }
                     let n = self.expect_ident()?;
                     self.pos += self.skip_brackets();
-                    params.push(Param { name: n, ty });
+                    params.push(Param { name: n.into(), ty: Rc::new(ty) });
                 } else {
                     let n = self.expect_ident()?;
                     params.push(Param {
-                        name: n,
-                        ty: TypeRef::new("Object"),
+                        name: n.into(),
+                        ty: Rc::new(TypeRef::new("Object")),
                     });
                 }
                 if !self.eat(P::Comma) {
                     break;
                 }
             }
+        }
+        if varargs_at.is_some_and(|i| i + 1 != params.len()) {
+            return Err(format!(
+                "Parse error at line {}: varargs parameter must be the last parameter",
+                self.line()
+            ));
         }
         self.expect(P::RParen)?;
         if self.eat_ident("throws") {
@@ -1345,28 +1465,35 @@ impl Parser {
             }
         }
         let body = self.parse_block_stmts()?;
-        Ok(Stmt::Func(FuncDef {
+        Ok(Stmt::Func(Rc::new(FuncDef {
             name,
             type_params,
             params,
             varargs,
             ret,
             body,
-        }))
+        })))
     }
 
     fn parse_block_stmts(&mut self) -> Result<Vec<Stmt>, String> {
         self.expect(P::LBrace)?;
         let mut stmts = Vec::new();
+        let mut lines = Vec::new();
         while !self.check(P::RBrace) && !self.at_end() {
+            lines.push(self.tokens[self.pos].line);
             stmts.push(self.parse_statement()?);
         }
         self.expect(P::RBrace)?;
+        // 记下每条语句的起始行，按语句列表的缓冲区地址关联（见 `block_lines`）。
+        self.block_lines.insert(stmts.as_ptr() as usize, lines);
         Ok(stmts)
     }
 
     fn parse_expr(&mut self) -> Result<Expr, String> {
-        self.parse_assignment()
+        self.enter_limit(MAX_EXPR_DEPTH)?;
+        let r = self.parse_assignment();
+        self.leave();
+        r
     }
 
     fn parse_assignment(&mut self) -> Result<Expr, String> {
@@ -1491,6 +1618,11 @@ impl Parser {
             self.pos += 2;
             return Ok(Expr::Int(i32::MIN as i64));
         }
+        // `-9223372036854775808L` 同理：lexer 用 i64::MIN 标记这个超上限的字面量。
+        if self.check(P::Minus) && matches!(self.peek_at(1), Tok::Long(v) if *v == i64::MIN) {
+            self.pos += 2;
+            return Ok(Expr::Long(i64::MIN));
+        }
         if self.eat(P::Minus) {
             return Ok(Expr::Unary(UnOp::Neg, Box::new(self.parse_unary()?)));
         }
@@ -1514,6 +1646,28 @@ impl Parser {
             });
         }
         self.parse_postfix()
+    }
+
+    /// `(X) …` 里的 X 是否按类型名处理（`next` 是右括号之后的那个 token）。
+    ///
+    /// 首字母大写或基本类型照旧；脚本里声明过的类型不论大小写都算，
+    /// 所以小写类名的 `(foo) x` 也能识别成强转。
+    fn is_cast_name(&self, head: &str, next: &Tok) -> bool {
+        if looks_like_type(head) {
+            // `(X) - 1`：X 是大写变量时这是减法。Java 靠符号表区分，这里没有，
+            // 只在「不是基本类型、脚本里也没声明这个类、后面紧跟 `+`/`-`」时按二元运算处理；
+            // `(Foo) -x` 对引用类型本身不合法，误判面很小。
+            if matches!(next, Tok::P(P::Plus | P::Minus)) {
+                return is_primitive(head) || self.is_known_class(head);
+            }
+            return true;
+        }
+        self.is_known_class(head)
+    }
+
+    fn is_known_class(&self, head: &str) -> bool {
+        let last = head.rsplit('.').next().unwrap_or(head);
+        self.class_names.contains(last)
     }
 
     /// 尝试把 `(Type) expr` 解析为强制转换；不满足条件时回退。
@@ -1545,7 +1699,7 @@ impl Parser {
                 break;
             }
         }
-        if !looks_like_type(&head)
+        if !self.is_cast_name(&head, self.tok_at(end + 1))
             || !matches!(self.tok_at(end), Tok::P(P::RParen))
             || !can_start_expr(self.tok_at(end + 1))
         {
@@ -1725,8 +1879,8 @@ impl Parser {
                     let body = self.parse_lambda_body()?;
                     return Ok(Expr::Lambda {
                         params: vec![Param {
-                            name,
-                            ty: TypeRef::new("Object"),
+                            name: name.into(),
+                            ty: Rc::new(TypeRef::new("Object")),
                         }],
                         body,
                     });
@@ -1795,40 +1949,58 @@ impl Parser {
         }
     }
 
-    fn parse_lambda_body(&mut self) -> Result<LambdaBody, String> {
+    fn parse_lambda_body(&mut self) -> Result<Rc<LambdaBody>, String> {
         if self.check(P::LBrace) {
-            Ok(LambdaBody::Block(self.parse_block_stmts()?))
+            Ok(Rc::new(LambdaBody::Block(self.parse_block_stmts()?)))
         } else {
-            Ok(LambdaBody::Expr(Box::new(self.parse_assignment()?)))
+            Ok(Rc::new(LambdaBody::Expr(Box::new(self.parse_assignment()?))))
         }
     }
 
     /// 若当前位置是 `(params) ->` 则按 lambda 解析。
-    fn try_parse_lambda(&mut self) -> Result<Option<Expr>, String> {
-        let save = self.pos;
-        let mut depth = 0usize;
-        let mut k = 0usize;
-        loop {
-            match self.peek_at(k) {
-                Tok::P(P::LParen) => depth += 1,
+    /// 从 `start`（指向 `(`）向后找与之配对的 `)`，返回配对括号在 token 流中的下标。
+    ///
+    /// 以前每个调用点都从自己开始逐个数括号，表达式里括号嵌套多时是 O(n²)；
+    /// 现在把配对下标配一次，全部调用点共用。返回 None 表示 token 流耗尽或超过 4096。
+    fn matching_paren(&mut self, start: usize) -> Option<usize> {
+        if let Some(&m) = self.paren_pairs.get(&start) {
+            return m;
+        }
+        // 迭代扫描，用显式栈记录未闭合的 `(`，不递归：脚本里括号嵌套很深时
+        // 递归会打爆工作线程的栈。途中配对成功的内层括号一并记下。
+        let mut stack: Vec<usize> = vec![start];
+        let mut result = None;
+        let mut k = start + 1;
+        while k <= start + 4096 {
+            match self.tok_at(k) {
+                Tok::P(P::LParen) => stack.push(k),
                 Tok::P(P::RParen) => {
-                    depth -= 1;
-                    if depth == 0 {
+                    if let Some(open) = stack.pop() {
+                        self.paren_pairs.insert(open, Some(k));
+                    }
+                    if stack.is_empty() {
+                        result = Some(k);
                         break;
                     }
                 }
-                Tok::Eof => {
-                    self.pos = save;
-                    return Ok(None);
-                }
+                Tok::Eof => break,
                 _ => {}
             }
             k += 1;
-            if k > 4096 {
-                self.pos = save;
-                return Ok(None);
-            }
         }
+        // 只给 `start` 本身记否定结果：内层括号在这里超出 4096 窗口不代表它自己不配对。
+        if result.is_none() {
+            self.paren_pairs.insert(start, None);
+        }
+        result
+    }
+
+    fn try_parse_lambda(&mut self) -> Result<Option<Expr>, String> {
+        let save = self.pos;
+        let k = match self.matching_paren(save) {
+            Some(end) => end - save,
+            None => return Ok(None),
+        };
         if !matches!(self.peek_at(k + 1), Tok::P(P::Arrow)) {
             return Ok(None);
         }
@@ -1842,7 +2014,7 @@ impl Parser {
                 let mut ty = TypeRef::new("Object");
                 if let Some(t) = self.scan_type_from(self.pos) {
                     if matches!(self.tok_at(t), Tok::Ident(_)) {
-                        ty = self.parse_type_without_dims()?;
+                        ty = self.parse_type()?;
                     }
                 }
                 let n = self.expect_ident()?;
@@ -1852,7 +2024,7 @@ impl Parser {
                 if brackets > 0 {
                     ty.dims += brackets / 2;
                 }
-                params.push(Param { name: n, ty });
+                params.push(Param { name: n.into(), ty: Rc::new(ty) });
                 if !self.eat(P::Comma) {
                     break;
                 }
@@ -1931,10 +2103,43 @@ impl Parser {
                 Tok::Ident(n) if MODIFIERS.contains(&n.as_str()) => n.clone(),
                 _ => break,
             };
+            // `sealed` 是上下文关键字：后面不是类型声明时它是普通名字（`sealed = 1;`）。
+            if m == "sealed" && !self.sealed_starts_type_decl() {
+                break;
+            }
             self.pos += 1;
             out.push(m);
         }
         out
+    }
+
+    /// `sealed` 之后（跳过其余修饰符）是否是 class / interface / enum / record / 注解。
+    fn sealed_starts_type_decl(&self) -> bool {
+        let mut k = self.pos + 1;
+        loop {
+            if matches!(self.tok_at(k), Tok::Ident(n) if n == "non")
+                && matches!(self.tok_at(k + 1), Tok::P(P::Minus))
+            {
+                k += 3;
+            } else if matches!(self.tok_at(k), Tok::Ident(n) if MODIFIERS.contains(&n.as_str())) {
+                k += 1;
+            } else {
+                break;
+            }
+        }
+        matches!(self.tok_at(k), Tok::P(P::At))
+            || matches!(self.tok_at(k), Tok::Ident(n) if matches!(n.as_str(), "class" | "interface" | "enum" | "record"))
+    }
+
+    fn next_is_assign(&self) -> bool {
+        matches!(
+            self.peek_at(1),
+            Tok::P(
+                P::Assign | P::PlusAssign | P::MinusAssign | P::StarAssign | P::SlashAssign
+                    | P::PercentAssign | P::AmpAssign | P::PipeAssign | P::CaretAssign
+                    | P::ShlAssign | P::ShrAssign | P::ShrUAssign
+            )
+        )
     }
 
     fn parse_method_rest(
@@ -1946,6 +2151,7 @@ impl Parser {
         self.expect(P::LParen)?;
         let mut params = Vec::new();
         let mut varargs = false;
+        let mut varargs_at: Option<usize> = None;
         if !self.check(P::RParen) {
             loop {
                 self.skip_annotations();
@@ -1953,14 +2159,21 @@ impl Parser {
                 let ty = self.parse_type()?;
                 if self.eat(P::Ellipsis) {
                     varargs = true;
+                    varargs_at = Some(params.len());
                 }
                 let n = self.expect_ident()?;
                 self.pos += self.skip_brackets();
-                params.push(Param { name: n, ty });
+                params.push(Param { name: n.into(), ty: Rc::new(ty) });
                 if !self.eat(P::Comma) {
                     break;
                 }
             }
+        }
+        if varargs_at.is_some_and(|i| i + 1 != params.len()) {
+            return Err(format!(
+                "Parse error at line {}: varargs parameter must be the last parameter",
+                self.line()
+            ));
         }
         self.expect(P::RParen)?;
         if self.eat_ident("throws") {
@@ -2077,6 +2290,25 @@ impl Parser {
         name: &str,
         kind: ClassKind,
     ) -> Result<(), String> {
+        self.enter()?;
+        // 嵌套类会复用这个临时累加器，先存外层的，解析完再恢复。
+        let saved = std::mem::take(&mut self.static_lines_tmp);
+        let r = self.parse_class_body_inner(def, name, kind);
+        let lines = std::mem::replace(&mut self.static_lines_tmp, saved);
+        if r.is_ok() {
+            self.block_lines
+                .insert(def.static_init.as_ptr() as usize, lines);
+        }
+        self.leave();
+        r
+    }
+
+    fn parse_class_body_inner(
+        &mut self,
+        def: &mut ClassDef,
+        name: &str,
+        kind: ClassKind,
+    ) -> Result<(), String> {
         if kind == ClassKind::Enum {
             loop {
                 if self.check(P::RBrace) || self.check(P::Semi) {
@@ -2172,6 +2404,14 @@ impl Parser {
             // static { ... }
             if is_static && self.check(P::LBrace) {
                 let stmts = self.parse_block_stmts()?;
+                // static_init 是把多个 static 块拼接起来的，地址和单独解析出来的列表不同；
+                // 这里先收集行号，等类体解析完再按拼接后的地址登记。
+                let lines = self
+                    .block_lines
+                    .get(&(stmts.as_ptr() as usize))
+                    .cloned()
+                    .unwrap_or_default();
+                self.static_lines_tmp.extend(lines);
                 def.static_init.extend(stmts);
                 continue;
             }
@@ -2230,8 +2470,8 @@ impl Parser {
                     .iter()
                     .zip(def.component_types.iter())
                     .map(|(n, t)| Param {
-                        name: n.clone(),
-                        ty: t.clone(),
+                        name: n.as_str().into(),
+                        ty: Rc::new(t.clone()),
                     })
                     .collect();
                 def.ctors.push(Rc::new(MethodDef {
@@ -2284,7 +2524,9 @@ impl Parser {
                     let mut fname = member_name;
                     loop {
                         let mut fty = ty.clone();
-                        fty.dims += self.skip_brackets() / 2;
+                        let brackets = self.skip_brackets();
+                        self.pos += brackets;
+                        fty.dims += brackets / 2;
                         let init = if self.eat(P::Assign) {
                             Some(self.parse_assignment()?)
                         } else {
@@ -2340,7 +2582,9 @@ impl Parser {
             loop {
                 let mut ty = self.parse_type()?;
                 let pname = self.expect_ident()?;
-                ty.dims += self.skip_brackets() / 2;
+                let dims = self.skip_brackets() / 2;
+                self.pos += dims * 2;
+                ty.dims += dims;
                 params.push(pname);
                 param_types.push(ty);
                 if !self.eat(P::Comma) {
@@ -2439,7 +2683,7 @@ impl Parser {
         let same_params = def
             .ctors
             .iter()
-            .any(|c| c.params.len() == params.len() && c.params.iter().zip(params.iter()).all(|(a, b)| a.name == *b));
+            .any(|c| c.params.len() == params.len() && c.params.iter().zip(params.iter()).all(|(a, b)| &*a.name == b.as_str()));
         if !same_params {
             let ctor_body: Vec<Stmt> = params
                 .iter()
@@ -2454,8 +2698,8 @@ impl Parser {
                 .iter()
                 .zip(param_types.iter())
                 .map(|(n, t)| Param {
-                    name: n.clone(),
-                    ty: t.clone(),
+                    name: n.as_str().into(),
+                    ty: Rc::new(t.clone()),
                 })
                 .collect();
             def.ctors.push(Rc::new(MethodDef {
@@ -2541,6 +2785,30 @@ mod annotation_tests {
 
     #[test]
     fn validates_sealed_types_nested_in_classes() {
+    #[test]
+    fn contextual_keywords_and_untyped_methods() {
+        // 省略返回类型的方法：形参可以带类型，也可以带类型形参。
+        assert!(parse("add(int a, int b) { return a + b; }").is_ok());
+        assert!(parse("<T> add(T a) { return a; }").is_ok());
+        assert!(parse("add(a, b) { return a; }").is_ok());
+        // `sealed` 后面不是类型声明时是普通名字。
+        assert!(parse("sealed = 1; print(sealed);").is_ok());
+        assert!(parse("sealed class Shape {}").is_ok());
+        assert!(parse("sealed public class Shape {}").is_ok());
+        // `yield(1);` 是方法调用；switch 里的 yield 语句不受影响。
+        for src in ["yield(1);", "yield = 2;"] {
+            let Ok(stmts) = parse(src) else { panic!("{src}") };
+            assert!(matches!(stmts[0], Stmt::Expr(_)), "{src}");
+        }
+        assert!(parse("int yield = 1;").is_ok());
+        assert!(parse("int s = switch (1) { case 1: yield 10; default: yield 20; };").is_ok());
+        // 十六进制浮点不支持，但要报出明确的错误。
+        for src in ["int x = 0x1p3;", "double d = 0x1.8p1;"] {
+            let err = parse(src).unwrap_err();
+            assert!(err.contains("hexadecimal floating-point literals are not supported"), "{err}");
+        }
+        assert!(parse("int y = 0xFF;").is_ok());
+    }
         // 嵌套 sealed 的直接子类型必须 final / sealed / non-sealed。
         let err = parse(
             "class Outer { sealed interface Shape permits Circle {} \

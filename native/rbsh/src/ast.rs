@@ -77,8 +77,10 @@ pub struct Annotation {
 /// 方法/函数/构造器的形参。
 #[derive(Debug, Clone)]
 pub struct Param {
-    pub name: String,
-    pub ty: TypeRef,
+    /// 共享的名字：函数每调用一次都要按它建作用域表项，`Rc<str>` 让这一步只增引用计数。
+    pub name: Rc<str>,
+    /// 类型也共享：函数每调用一次都要把形参类型登记到作用域，`Rc` 让这一步不克隆字符串。
+    pub ty: Rc<TypeRef>,
 }
 
 /// 类型参数声明，例如 `T extends Number & Comparable<T>`。
@@ -194,7 +196,8 @@ pub enum Expr {
     Lambda {
         /// 形参带类型：bsh 用它做签名校验和强类型绑定；`(a) -> ...` 这种无类型写法记作 Object。
         params: Vec<Param>,
-        body: LambdaBody,
+        /// 闭包求值只克隆这个 `Rc`，不再拷贝整段函数体。
+        body: std::rc::Rc<LambdaBody>,
     },
     MethodRef(Box<Expr>, String),
 }
@@ -411,7 +414,7 @@ pub enum Stmt {
         subject: Expr,
         sections: Vec<SwitchSection>,
     },
-    Func(FuncDef),
+    Func(std::rc::Rc<FuncDef>),
     Import {
         name: String,
         is_static: bool,
