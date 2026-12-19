@@ -20,5 +20,14 @@ dist/
 source/
 官方bsh/
 ui-design/
+
+# 开发过程文档（审查报告 / 修复单 / 方案稿），仅本地保留
+QEDGE_ENGINE_REVIEW.md
+RBSH_ANON_CLASS_FIX_*.md
+RBSH_ENGINE_FIXLIST.md
+RBSH_PERF_RESOLVE_FIX.md
+RBSH_SUBCLASS_BRIDGE.md
+rbsh-*.md
+.vscode/
 .DS_Store
 Thumbs.db

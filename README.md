@@ -124,9 +124,6 @@ adb shell cat /data/data/me.lengyu.rbsh/files/subclass_probe.txt
 ## 文档
 
 - [RBSH_ENGINE_GUIDE.md](RBSH_ENGINE_GUIDE.md) — 引擎能力清单（支持 / 不支持项）
-- [RBSH_SUBCLASS_BRIDGE.md](RBSH_SUBCLASS_BRIDGE.md) — DexMaker 子类桥接说明
-- [RBSH_ENGINE_FIXLIST.md](RBSH_ENGINE_FIXLIST.md) — 问题修复记录
-- [rbsh-性能优化.md](rbsh-性能优化.md) — 性能优化记录
 
 ## 许可证
 
