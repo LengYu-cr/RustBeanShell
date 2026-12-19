@@ -9,15 +9,29 @@
 
 ## 0. 一句话结论
 
-引擎已经把「静态调用、类名解析、方法 ID、输出攒批」做完了，剩下的开销集中在三处：
+**现状（2026-12-19）：第 2、3 节列出的热点都已处理完**，没有待做的条目。改完的写在各节的状态里；3.1 的 `MethodHandle` 实测更慢，已撤回；收益低的几处小项搁置，列在本节末尾。
 
-| 类别 | 根因 | 影响场景 | 预期收益（估） |
-|---|---|---|---|
-| A. 每次 Java 调用返回值 | 固定多 1 次 JNI（typeTag）+ 1 对全局引用增删 | `list.get(i)`、`map.get(k)`、builder 链以外的所有调用 | Java 密集脚本快 30–50% |
-| B. 值与名字的堆分配 | `Value::Str(String)` 读一次克隆一次；函数调用按参数名重新分配 String | 字符串多的脚本、递归/高频脚本函数 | 纯脚本热点循环快 15–30% |
-| C. 调用路径上的零碎分配 | 每次桥接都 `format!` 上下文；`find_func` 克隆 Vec | 所有调用 | 5–10%，改动很小 |
+主要改动和实测结果（同一台 Redmi 真机）：
 
-按「改动小 / 收益大」排序，建议先做 **1、2、4、6** 四条。
+| 类别 | 改动 | 实测耗时 |
+|---|---|---|
+| Java 调用返回值 | 返回值分类随值一次取回，少一次 JNI（2.2）；装箱改走 `valueOf`（2.1） | 没有拆开量；提速未实测 |
+| 高频方法内联 | `StringBuilder.append` / `toString`、`List.size` / `isEmpty` / `get` / `add`、`Integer` / `Long.valueOf` 不再经过反射（3.2） | `list.get(0)` 30 万次 2510 → 约 920 ms |
+| Java 对象的持有方式 | 全局引用换成按会话的句柄表（2.3） | 持平：`new Object()` 20 万次 781 / 755 → 760 / 760 ms，`list.get(0)` 20 万次 438 / 435 → 465 / 473 ms |
+| 值与名字的堆分配 | 字符串、参数名、候选函数表、函数体改为 `Rc` 共享（2.4、2.5、2.7、2.12） | 提速未实测 |
+| 脚本函数调用 | 作用域改成固定槽位加哈希溢出区（3.3） | `fib(24)` 175 → 154 ms；3 个 `String` 参数的函数调用 593 → 547 ms |
+| 闭包代理的回收 | 没逃逸的靠引用计数释放，逃逸的弱化后随 Java GC 回收（2.12） | 不涉及耗时；循环 6 万次创建并逃逸的 `Runnable` 代理全部回收 |
+
+句柄表一组用与 release 等价的 bench 包量，各两轮；其余各项在新增 bench 构建类型之前量，所用构建类型没有记录，每项一到两轮，轮间波动约 ±8%。
+
+仍然搁置的小项：
+
+- `byte` / `short` 实参装箱仍走构造器（2.1）。
+- `TypeRef.raw` 仍是 `String`，带类型的参数每次调用克隆一次类型（2.5）。
+- 白名单之外、会原地改写引用类型数组的方法，调用后脚本里仍是旧数据（2.10）。
+- 帧里还有裸 lambda 捕获同一帧时，同帧的代理不释放；`Closure.params` 每次求值仍克隆（2.12）。
+- 重载打分时空实参的 -1 分可能被其余实参盖过（3.2）。
+- 没有做「按槽位索引直接写」的 AST 改造（3.3）。
 
 ---
 
@@ -62,10 +76,24 @@
 
 ### 2.3 ★ 每个返回对象都变成全局引用
 **位置**：java.rs `as_object` → `new_global_ref`
-**状态：已实测，暂不改（2026-12-19）。** 用临时计时代码在真机上量了（debug 包，ART 对可调试应用开启 CheckJNI，release 包的数值未测）：
-- 单次 `NewGlobalRef` 约 8.9 µs，`DeleteGlobalRef` 约 0.4 µs，而 `NewLocalRef` 约 0.16 µs、`GetObjectClass` 约 0.1 µs。
-- `for (int i = 0; i < 200000; i++) { Object o = new Object(); }` 共 7150 ms，其中 `new_global_ref` 占 3662 ms（51%）；`Object o = list.get(0)` 循环 20 万次共 5015 ms，其中占 3309 ms（66%）。
-不按下面的短期方案改，原因：① 这两个最费时的写法都是把对象存进变量，按「存进作用域才升级」的规则仍然要建全局引用，省不掉；② `java.rs` 的 `scoped` 每次桥接调用都 `push_local_frame` / `pop_local_frame`，局部引用出不了 `scoped`，懒升级要先把这套分帧改掉，再把 `Value::Obj` 换成可变状态类型，改动面覆盖整个解释器；③ 收益只在 `a.b().c()` 这类不落变量的中间对象上，没有量过它们占多少。
+**状态：已完成（2026-12-19）。** 按下面的长期方案改成 Kotlin 侧按会话的句柄表：
+
+- **结构**：`Value::Obj` 改为 `ObjRef{inner: Rc<ObjInner>}`，`ObjInner` 不再持有 `GlobalRef`，而是句柄表的一个槽位（`RefKind::Handle{session, slot}`）。表在 JavaBridge.kt `HandleTable`，按会话一张，1024 个槽位一块，`chunks` 块数组只增不换，所以扩容不改已有槽位的下标，Rust 侧存的 `(session, slot)` 不用刷新。对象数组创建走 `handleChunk` 一次取 n 个槽位。
+- **取对象**：`ObjRef::load(env)` → `handleGet(session, slot)`，一次 `CallStaticObjectMethod`，不再有 `NewGlobalRef` / `DeleteGlobalRef`。
+- **释放**：`ObjInner` 析构时归还槽位。析构取 env 的方式：`SessionGuard::enter` 时经 `enter_native` 把当前 `JNIEnv*` 记进 thread_local `ENV_PTR`，析构时从这里取；没有 env、或线程上有挂起异常（JNI 不允许带着异常调静态方法）时进 `PENDING_RELEASE` 队列，下一次进入 native 时归还。
+- **按底层对象比较**：`same_object`、`lock_monitor`、`register_method_ref` 都先把两侧 `load` 成 `JObject` 再用 `IsSameObject`，不比较槽位号（同一对象可能占两个槽位）。
+- **槽位复用**：释放时先清空槽位里的对象，下标再进空闲栈，下次分配直接复用，没有旧对象残留。
+
+真机耗时（Redmi，与 release 等价的 bench 包，改前改后各量两轮）：
+
+| 用例 | 改前（全局引用） | 句柄表 |
+|---|---|---|
+| `new Object()` 循环 20 万次 | 781 / 755 ms | 760 / 760 ms |
+| `list.get(0)` 循环 20 万次 | 438 / 435 ms | 465 / 473 ms |
+
+**耗时持平，没有提速**：每次取对象仍是一次 JNI 调用，只是把 `NewGlobalRef` 换成了 `CallStaticObjectMethod`。这项改动的收益在别处：对象不再占 JNI 全局引用表，循环里创建并逃逸的代理可以回收（见 2.12），不再出现 `global reference table overflow`。
+
+改前的实测留档（debug 包，ART 对可调试应用开启 CheckJNI）：单次 `NewGlobalRef` 约 8.9 µs，`DeleteGlobalRef` 约 0.4 µs，`NewLocalRef` 约 0.16 µs；`new Object()` 循环 20 万次 7150 ms，其中 `new_global_ref` 占 51%；`list.get(0)` 循环 20 万次 5015 ms，占 66%。
 **问题**：全局引用增删各是一次 JVM 级操作，且比局部引用贵（要走全局表 + 并发）。`for (Object o : list)` 这种循环会制造 N 个全局引用，再在变量被覆盖时逐个删除。
 **建议**（分两步）：
 - **短期**：对 `Kind::Str` 以外的小对象不立即建全局引用，而是延后到「值真的离开当前 native 调用」时。`invoke` 返回的局部引用在 `scoped` 帧内有效，只有存进作用域 / 字段 / 数组时才升级为全局引用（`Value::Obj` 改成 `Rc<ObjCell>`，内部 `local` → `global` 懒升级）。需要配合 `nativeSuspend` 把未升级的引用先升级，避免出帧失效。
@@ -134,16 +162,21 @@
 真机结果：自检新增 3 条（闭包捕获变量、循环 1 万次创建 `Runnable` 代理、循环 1 万次回调），`ROUND2 181/181`，崩溃 0 条。**没有做改前改后对比，提速未实测。**
 **发现一个既有问题（已修，2026-12-19）**：循环里创建的 lambda 如果被转成 Java 代理并注册，闭包会捕获当轮的作用域帧，帧里的代理对象（全局引用）直到整个脚本跑完才释放。修前实测循环 10 万次会报 `global reference table overflow (max=51200)` 崩溃，1 万次正常。
 
-**修法：Rust 侧引用计数释放，不靠 GC。** `Value::Obj` 改为包装类型 `ObjRef`（内含 jni `GlobalRef`），lambda 代理额外带一个 `Arc<ProxyHook>`。代理的最后一个 Rust `Value` 释放时，钩子把 `Session.lambdas` 里对应的闭包移除（先 remove 出表再丢，重入时排队，只在会话的脚本线程上生效；会话销毁前先清掉线程登记让钩子空操作）。
+**修法：Rust 侧引用计数释放，不靠 GC。** `Value::Obj` 改为包装类型 `ObjRef`（当时内含 jni `GlobalRef`，现为由 `Rc` 共享的句柄表槽位，见 2.3），lambda 代理额外带一个 `ProxyHook`。代理的最后一个 Rust `Value` 释放时，钩子把 `Session.lambdas` 里对应的闭包移除（先 remove 出表再丢，重入时排队，只在会话的脚本线程上生效；会话销毁前先清掉线程登记让钩子空操作）。
 
-- **逃逸即永久保留**：代理只要以任何形式离开 Rust 的 `Value` 体系（`to_java` 传参 / 放进数组 / 写字段、`register_method_ref`、`keep_throwable`、交给宿主），就记进 `Session.pinned_lambdas`，保留到会话结束。
+- **已逃逸代理的弱化与回收（2026-12-19）**：交给 Java 的代理不再一律保留到会话结束。帧结束时，若闭包已逃逸（在 `pinned_lambdas` 里）且帧里的代理没有被帧外的 Rust 变量持有（`!proxy_held_outside`），就把句柄表里这个槽位从强持有改成 `WeakReference`（`handleWeaken`）。Java 侧不再引用代理后（例如 `list.clear()` 再 GC），槽位被清空；eval 结束时 `collect_weak_lambdas` 向 Kotlin 取已清槽位列表（`handleCollectWeak`），把对应闭包移出表，闭包保住的帧随之释放，槽位归还空闲栈。
+  - 释放条件：代理所在的帧只被这个闭包自己持有，且帧里的代理引用计数为 1。否则帧还会留着，闭包留在表里。
+  - 回调时读到已弱化的变量：Java 还持有就取弱引用；已清空则按 lambda id 用表里的闭包重建代理（`make_proxy_raw`）并改回强持有，不返回 null。
+  - 槽位复用安全：已清的弱化槽位不立即复用，等 Rust 归还后才进空闲栈，旧代理不会被重建到别的对象上。
 - **自环处理**：`Runnable r = () -> {}` 写在循环体帧里时，闭包捕获的正是这一帧，帧又持有 `r` 的代理，引用计数永远到不了零。`pop_scope` 在帧结束时检查：若持有这一帧的闭包恰好就是帧里存着代理的那些，并且它们在帧结束后都不会再被执行（没有逃逸，代理和裸闭包在帧外都没有持有者），才把绑定清掉；只要有一个还会活着，整帧都保留。因此 `keep = r` 后覆盖 `r`、被别的闭包经帧持有、传给 Java 后再回调的代理都仍然可用。
   - 第一版只看「持有帧的闭包是否都是帧里的代理」，漏掉了闭包本身还活着的情况：`a = () -> { r.run(); }` 把 `a` 传给 Java 或存进外层变量后，帧结束时 `r` 被清成 null，回调报 `NullPointerException`。已按上面的规则修正，并加了 `lambda-lp6` / `lambda-lp7` 两条回归用例。
   - 保守取舍：帧里若还有裸 lambda（`Object o = () -> {}`）捕获同一帧，同帧里的代理不会释放，属于多留不漏删。
-- **局限**：交给 Java 的代理（包括对代理调用一次方法，如 `r.run()`）都会保留到会话结束。单个会话里这类代理累计超过约 5 万个仍会触发全局引用表上限，需要宿主定期销毁重建会话。
-- 回收靠的是 Rust 引用计数，不是 GC；Kotlin 侧 `WeakReference` 方案已删除（跨 JNI 引用环导致一个都回收不了）。
+- **局限**：逃逸代理的回收时机取决于 Java GC，GC 没跑之前仍占槽位；不再受 JNI 全局引用表上限约束。
+- 两类代理各靠一边回收：没逃逸的靠 Rust 引用计数；逃逸的靠 Kotlin `WeakReference` 加 Rust 侧释放闭包两步完成。只用 `WeakReference` 时跨 JNI 引用环一个都收不了，只用引用计数时代理被 Java 持有时闭包永远留着。
 
-真机结果（Redmi，Android 16）：自检新增 `lambda-lp1-60k-in-loop`（循环 6 万次创建 `Runnable` 代理，不交给 Java 的随帧释放，只执行最后一个，输出 `loop-done:60000:1`）、`lambda-lp2-escaped-to-java`（传给 Java 后清掉脚本变量，跨 eval 回调）、`lambda-lp3-keep-alias`（`keep = r` 后覆盖 `r`）、`lambda-lp4-captured-by-closure` / `lambda-lp5-captured-after-overwrite`（被另一个闭包持有、外层变量覆盖后仍可用）、`lambda-lp6-escaped-reads-sibling` / `lambda-lp7-outer-alias-reads-sibling`（读同帧兄弟变量的闭包逃逸后仍可用）；`CASES 38/38`、`ROUND2 198/198`、`DESTROY 1/1`，崩溃 0 条。没有做改前改后耗时对比。
+真机结果（Redmi，Android 16）：自检新增 `lambda-lp1-60k-in-loop`（循环 6 万次创建 `Runnable` 代理，不交给 Java 的随帧释放，只执行最后一个，输出 `loop-done:60000:1`）、`lambda-lp2-escaped-to-java`（传给 Java 后清掉脚本变量，跨 eval 回调）、`lambda-lp3-keep-alias`（`keep = r` 后覆盖 `r`）、`lambda-lp4-captured-by-closure` / `lambda-lp5-captured-after-overwrite`（被另一个闭包持有、外层变量覆盖后仍可用）、`lambda-lp6-escaped-reads-sibling` / `lambda-lp7-outer-alias-reads-sibling`（读同帧兄弟变量的闭包逃逸后仍可用）、`lambda-lp8-60k-escaped-in-loop`（循环里 `for (int i=0;i<60000;i++){Runnable r=()->{hits++;}; list.add(r);}`，6 万个全部逃逸，执行最后一个）、`lambda-lp9-rebuild-after-gc`（逃逸代理被 GC 回收后回调，按 lambda id 重建）、`lambda-lp10-held-by-java-after-gc`（Java 仍持有的 100 个代理 GC 后照常回调）。
+内部状态核对（临时日志，已删除）：lp8 执行完 6 万个代理全部弱化、一个未收；清空 list 并 GC 后收回 60000 个，下一轮 eval 时空闲栈为 60000，说明 Rust 侧闭包和帧确实释放。
+最终 `CASES 43/43`、`ROUND2 202/202`、`DESTROY 1/1`，崩溃 0 条。弱化版本的耗时（bench 包）：`new Object()` 循环 20 万次 840 / 775 ms，`list.get(0)` 循环 20 万次 454 / 447 ms，与 2.3 的两组数据在同一个范围内。
 **问题**：每次对 lambda 表达式求值都克隆 AST 和所有作用域。审查报告 I-1 / I-7 已从正确性角度指出；性能上，在循环里创建回调的脚本每轮都付这笔开销。
 **建议**：与 I-1 的修法一致——作用域改 `Rc<RefCell<ScopeMap>>`，AST 用 `Rc<LambdaBody>`。
 
@@ -206,4 +239,6 @@ Kotlin 侧 `findMethod` 已有 `lastHit` 快路径，但最终仍是 `Method.inv
 | 全局引用 | `dumpsys meminfo <pid>` 的 `Global refs`；或 `adb shell kill -10 <pid>` 触发 ANR 转储看 `JNI: Global references` |
 | 脚本基准 | ① 纯脚本空循环 ② `fib(24)` ③ `list.get(i)` 百万次 ④ 字符串拼接百万次 ⑤ `sb.append` 链；改前后各跑 5 次取中位数 |
 
-建议把这 5 个基准写进 `assets/samples/`，每次改引擎跑一遍，把结果追加到文档 8.2。
+耗时用例已经在自检 `SubclassProbe.kt` 里：`perf-loop`、`perf-static`、`perf-bridge-static`、`perf-scriptcall`、`perf-instanceof`、`perf-catch`、`perf-methodref`、`perf-ht-new`、`perf-ht-get`，随 `SUBCLASS_PROBE` 广播一起跑，输出里直接是毫秒数。`assets/samples/` 里只有示例脚本，没有基准脚本。
+
+**量耗时要用 bench 包**（`./gradlew assembleBench`，与 release 等价，不混淆）。debug 包受 Kotlin 调试构建影响，同样的脚本明显偏慢：`perf-ht-new` 在 debug 包约 1900 ms，在 bench 包约 760–840 ms。

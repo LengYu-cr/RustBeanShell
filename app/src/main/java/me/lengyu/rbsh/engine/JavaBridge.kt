@@ -342,6 +342,124 @@ internal object JavaBridge {
         return field.get(target)
     }
 
+    // ---------------------------------------------------------------- 句柄表
+    //
+    // Rust 侧脚本持有的 Java 对象不再逐个建全局引用，而是登记到按会话的句柄表：
+    // 每个对象占一个槽位，Rust 只记（会话, 槽位），用到时从表里读（局部引用）。
+    // 表按固定大小的块分配，块数组一经创建不再替换，Rust 可以按块缓存表引用。
+
+    /** 每块的槽位数，必须是 2 的幂（Rust 侧用移位算块号和块内下标）。 */
+    private const val HANDLE_CHUNK = 1024
+
+    /** 弱化的槽位：只弱持有对象；`ref` 为 null 表示对象已被回收（槽位仍占着，直到 Rust 归还）。 */
+    private class WeakSlot(val id: Long, var ref: WeakReference<Any?>?)
+
+    /** 按会话的句柄表：`chunks` 的块数组不替换，`free` 是空闲槽位栈。 */
+    private class HandleTable {
+        val chunks = ArrayList<Array<Any?>>()
+        /** 已分配过的槽位区间是 [0, high)。 */
+        var high = 0
+        var free = IntArray(64)
+        var freeN = 0
+        /** 弱化过的槽位下标；可能含已复用的陈旧项，扫描时顺带剔除。 */
+        val weakSlots = ArrayList<Int>()
+
+        fun alloc(obj: Any?): Int {
+            val i = if (freeN > 0) free[--freeN] else {
+                if (high == chunks.size * HANDLE_CHUNK) chunks.add(arrayOfNulls(HANDLE_CHUNK))
+                val n = high
+                high += 1
+                n
+            }
+            chunks[i / HANDLE_CHUNK][i % HANDLE_CHUNK] = obj
+            return i
+        }
+
+        fun release(i: Int) {
+            chunks[i / HANDLE_CHUNK][i % HANDLE_CHUNK] = null
+            if (freeN == free.size) free = free.copyOf(free.size * 2)
+            free[freeN++] = i
+        }
+
+        /** 第 `i` 个槽位的对象：强持有的直接返回，弱化的看引用是否还在，已回收返回 null。 */
+        fun get(i: Int): Any? {
+            val v = chunks[i / HANDLE_CHUNK][i % HANDLE_CHUNK]
+            return if (v is WeakSlot) v.ref?.get() else v
+        }
+    }
+
+    private val handleTables = java.util.concurrent.ConcurrentHashMap<Long, HandleTable>()
+
+    /** 登记一个对象，返回槽位。 */
+    @JvmStatic
+    fun handleAlloc(session: Long, obj: Any?): Int =
+        handleTables.getOrPut(session) { HandleTable() }.alloc(obj)
+
+    /** 归还槽位；会话表已销毁时忽略。 */
+    @JvmStatic
+    fun handleRelease(session: Long, slot: Int) {
+        handleTables[session]?.release(slot)
+    }
+
+    /** 取第 `n` 块的数组；会话或块不存在时返回 null。 */
+    @JvmStatic
+    fun handleChunk(session: Long, n: Int): Any? =
+        handleTables[session]?.chunks?.getOrNull(n)
+
+    /** 把槽位改成弱持有；槽位已被弱化或已空时什么也不做。 */
+    @JvmStatic
+    fun handleWeaken(session: Long, slot: Int, id: Long) {
+        val t = handleTables[session] ?: return
+        val v = t.chunks.getOrNull(slot / HANDLE_CHUNK)?.get(slot % HANDLE_CHUNK) ?: return
+        if (v is WeakSlot) return
+        t.chunks[slot / HANDLE_CHUNK][slot % HANDLE_CHUNK] = WeakSlot(id, WeakReference(v))
+        t.weakSlots.add(slot)
+    }
+
+    /** 弱化槽位的对象；Java 仍持有就返回它，已被回收返回 null。 */
+    @JvmStatic
+    fun handleGet(session: Long, slot: Int): Any? =
+        handleTables[session]?.get(slot)
+
+    /** 弱化槽位被回收后 Rust 重建了代理：改回强持有。 */
+    @JvmStatic
+    fun handleSet(session: Long, slot: Int, obj: Any?) {
+        val t = handleTables[session] ?: return
+        t.chunks.getOrNull(slot / HANDLE_CHUNK)?.set(slot % HANDLE_CHUNK, obj)
+    }
+
+    /**
+     * 收割已回收的弱化槽位：记下「已清」、从弱位表移除，返回 (lambda id, 槽位) 对。
+     * 槽位本身不释放，等 Rust 归还，避免 Rust 仍持有的下标被别的对象复用。
+     */
+    @JvmStatic
+    fun handleCollectWeak(session: Long): LongArray {
+        val t = handleTables[session] ?: return LongArray(0)
+        val out = ArrayList<Long>()
+        var w = 0
+        for (i in t.weakSlots) {
+            val v = t.chunks.getOrNull(i / HANDLE_CHUNK)?.get(i % HANDLE_CHUNK)
+            if (v !is WeakSlot) continue  // 槽位已复用
+            if (v.ref?.get() == null) {
+                v.ref = null
+                out.add(v.id)
+                out.add(i.toLong())
+            } else {
+                t.weakSlots[w++] = i
+            }
+        }
+        while (t.weakSlots.size > w) t.weakSlots.removeAt(t.weakSlots.size - 1)
+        val arr = LongArray(out.size)
+        for (k in out.indices) arr[k] = out[k]
+        return arr
+    }
+
+    /** 会话销毁：清空所有槽位后丢弃表。 */
+    @JvmStatic
+    fun handleDestroy(session: Long) {
+        handleTables.remove(session)?.chunks?.forEach { a -> java.util.Arrays.fill(a, null) }
+    }
+
     @JvmStatic
     fun toStringValue(value: Any?): String = value?.toString() ?: "null"
 

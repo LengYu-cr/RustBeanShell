@@ -15,28 +15,51 @@ use jni::sys::jvalue;
 use jni::JNIEnv;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::ops::{Deref, DerefMut};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
 
 use crate::interp::{infer_elem, ArrayVal, Value};
 
-/// 解释器 `Value::Obj` 持有的 Java 对象全局引用；克隆共享同一个 JNI 全局引用。
+/// 解释器 `Value::Obj` 持有的 Java 对象引用。
+///
+/// 常规对象登记在 Kotlin 侧按会话维护的句柄表里（`JavaBridge.handleAlloc`），
+/// 这里只记「会话 + 槽位」；克隆共享同一条记录，最后一个引用释放时才归还槽位。
+/// 用到对象时在当前局部帧内从表里读出来（局部引用，只在当前 [`scoped`] 帧内有效），
+/// 不再为每个对象建、删全局引用。必须跨帧长期持有的少数对象（异常实体、
+/// 匿名子类实例的句柄）仍直接持有全局引用。
 ///
 /// lambda 代理额外带一个 `ProxyHook`：闭包捕获的作用域帧里正好抓着这个代理，
-/// 「会话 lambda 表 → 闭包 → 帧 → 全局引用」成了跨 JNI 的引用环，Java GC 看不到 Rust 侧，
+/// 「会话 lambda 表 → 闭包 → 帧 → 代理」成了跨 JNI 的引用环，Java GC 看不到 Rust 侧，
 /// 永远回收不了。所以改为 Rust 引用计数：最后一个指向代理的 `Value` 释放时，把闭包从
-/// 会话 lambda 表里删掉，帧和全局引用随之释放。代理一旦以任何形式交给 Java（见
-/// [`pin_proxy`]）就永久保留到会话结束。
-#[derive(Clone)]
+/// 会话 lambda 表里删掉，帧和槽位随之释放。代理一旦以任何形式交给 Java（见
+/// [`pin_proxy`]）就永久保留到会话结束；唯一的例外是帧只被这个闭包保住、代理又只
+/// 被这一帧持有时，帧结束时把槽位弱化（见 [`ObjRef::weaken`]）：Java 不再持有代理后
+/// 可以回收，eval 结束时 Rust 据此释放闭包。
 pub struct ObjRef {
-    inner: GlobalRef,
-    hook: Option<Arc<ProxyHook>>,
+    inner: Rc<ObjInner>,
+}
+
+struct ObjInner {
+    kind: Cell<RefKind>,
+    global: RefCell<Option<GlobalRef>>,
+    hook: RefCell<Option<ProxyHook>>,
+    /// 句柄槽位已弱化：对象由 Kotlin 侧 `WeakReference` 持有，读取要经 `handleGet`。
+    weak: Cell<bool>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum RefKind {
+    /// 句柄表槽位。
+    Handle { session: i64, slot: i32 },
+    /// 直接持有全局引用。
+    Global,
 }
 
 struct ProxyHook {
     id: usize,
+    /// 代理的接口全名；方法引用的标记对象没有，为 `None`，这类代理不弱化。
+    class: Option<String>,
 }
 
 impl Drop for ProxyHook {
@@ -45,42 +68,378 @@ impl Drop for ProxyHook {
     }
 }
 
+impl Drop for ObjInner {
+    fn drop(&mut self) {
+        if let RefKind::Handle { session, slot } = self.kind.get() {
+            release_slot(session, slot);
+        }
+    }
+}
+
+/// 克隆只增加引用计数，句柄槽位不变。
+impl Clone for ObjRef {
+    fn clone(&self) -> Self {
+        ObjRef {
+            inner: Rc::clone(&self.inner),
+        }
+    }
+}
+
 impl From<GlobalRef> for ObjRef {
-    fn from(inner: GlobalRef) -> Self {
-        ObjRef { inner, hook: None }
+    fn from(global: GlobalRef) -> Self {
+        ObjRef {
+            inner: Rc::new(ObjInner {
+                kind: Cell::new(RefKind::Global),
+                global: RefCell::new(Some(global)),
+                hook: RefCell::new(None),
+                weak: Cell::new(false),
+            }),
+        }
     }
 }
 
-impl Deref for ObjRef {
-    type Target = GlobalRef;
-    fn deref(&self) -> &GlobalRef {
-        &self.inner
+thread_local! {
+    /// 本线程正在执行的原生调用的 JNIEnv 原始指针，析构归还句柄槽位时用。
+    static ENV_PTR: Cell<*mut jni::sys::JNIEnv> = const { Cell::new(std::ptr::null_mut()) };
+
+    /// 没拿到 env 时记下的待归还槽位（会话, 槽位），下次进入原生代码时统一归还。
+    static PENDING_RELEASE: RefCell<Vec<(i64, i32)>> = const { RefCell::new(Vec::new()) };
+
+    /// 本线程缓存的句柄表块引用：(会话, 各块数组)。Kotlin 侧不会替换已有的块数组，
+    /// 只在换会话时整体丢弃。
+    static HANDLE_CHUNKS: RefCell<(i64, Vec<Option<GlobalRef>>)> =
+        const { RefCell::new((0, Vec::new())) };
+}
+
+/// 每块槽位数是 2 的幂，与 Kotlin 侧 `HANDLE_CHUNK` 一致。
+const HANDLE_CHUNK_SHIFT: u32 = 10;
+
+/// 进入原生代码：记下本线程的 env，并归还之前攒下的槽位。返回的守卫离开作用域时清除记录，
+/// 之后的析构只登记到待归还列表，不会在已经离开 JNI 的线程上调用 JNI。
+pub fn enter_native(env: &mut JNIEnv) -> EnvGuard {
+    ENV_PTR.with(|p| p.set(env.get_raw()));
+    let pending = PENDING_RELEASE.with(|p| std::mem::take(&mut *p.borrow_mut()));
+    for (session, slot) in pending {
+        let _ = handle_release(env, session, slot);
+    }
+    EnvGuard
+}
+
+pub struct EnvGuard;
+
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        ENV_PTR.with(|p| p.set(std::ptr::null_mut()));
     }
 }
 
-impl DerefMut for ObjRef {
-    fn deref_mut(&mut self) -> &mut GlobalRef {
-        &mut self.inner
+fn release_slot(session: i64, slot: i32) {
+    let ptr = ENV_PTR.with(|p| p.get());
+    if ptr.is_null() {
+        PENDING_RELEASE.with(|p| p.borrow_mut().push((session, slot)));
+        return;
+    }
+    // SAFETY: 指针来自本线程正在执行的原生调用（守卫还在作用域内），期间线程保持附着。
+    let Ok(mut env) = (unsafe { JNIEnv::from_raw(ptr) }) else {
+        PENDING_RELEASE.with(|p| p.borrow_mut().push((session, slot)));
+        return;
+    };
+    // 有挂起异常（脚本错误正要抛回 Java）时不能再做 JNI 调用，先记下，下次进入原生代码时归还。
+    if env.exception_check().unwrap_or(true) {
+        PENDING_RELEASE.with(|p| p.borrow_mut().push((session, slot)));
+        return;
+    }
+    let _ = handle_release(&mut env, session, slot);
+}
+
+fn handle_alloc(env: &mut JNIEnv, session: i64, obj: &JObject) -> Result<i32, String> {
+    let Some((c, id)) = bridge(env, "handleAlloc", "(JLjava/lang/Object;)I") else {
+        return Err("JavaBridge.handleAlloc not found".into());
+    };
+    match call_static_raw(
+        env,
+        &c.bridge,
+        id,
+        ReturnType::Primitive(Primitive::Int),
+        &[JValue::Long(session), JValue::Object(obj)],
+    ) {
+        Ok(JValueOwned::Int(n)) => Ok(n),
+        Ok(_) => Err("handleAlloc did not return an int".into()),
+        Err(e) => {
+            if let Some(msg) = take_exception_quiet(env, "handleAlloc") {
+                return Err(msg);
+            }
+            Err(format!("handleAlloc: {e}"))
+        }
+    }
+}
+
+/// 归还槽位；会话表已销毁时 Kotlin 侧忽略。
+fn handle_release(env: &mut JNIEnv, session: i64, slot: i32) {
+    if let Some((c, id)) = bridge(env, "handleRelease", "(JI)V") {
+        let _ = call_static_raw(
+            env,
+            &c.bridge,
+            id,
+            ReturnType::Primitive(Primitive::Void),
+            &[JValue::Long(session), JValue::Int(slot)],
+        );
+    }
+}
+
+/// 把槽位改成弱持有。
+fn handle_weaken(env: &mut JNIEnv, session: i64, slot: i32, lambda: i64) {
+    if let Some((c, id)) = bridge(env, "handleWeaken", "(JIJ)V") {
+        let _ = call_static_raw(
+            env,
+            &c.bridge,
+            id,
+            ReturnType::Primitive(Primitive::Void),
+            &[
+                JValue::Long(session),
+                JValue::Int(slot),
+                JValue::Long(lambda),
+            ],
+        );
+    }
+}
+
+/// 弱化槽位的对象：Java 仍持有就有，已回收返回 `None`。
+fn handle_get<'local>(env: &mut JNIEnv<'local>, session: i64, slot: i32) -> Option<JObject<'local>> {
+    let (c, id) = bridge(env, "handleGet", "(JI)Ljava/lang/Object;")?;
+    match call_static_raw(
+        env,
+        &c.bridge,
+        id,
+        ReturnType::Object,
+        &[JValue::Long(session), JValue::Int(slot)],
+    )
+    .ok()?
+    {
+        JValueOwned::Object(o) if !o.is_null() => Some(o),
+        _ => None,
+    }
+}
+
+/// 弱化槽位重建代理后改回强持有。
+fn handle_set(env: &mut JNIEnv, session: i64, slot: i32, obj: &JObject) {
+    if let Some((c, id)) = bridge(env, "handleSet", "(JILjava/lang/Object;)V") {
+        let _ = call_static_raw(
+            env,
+            &c.bridge,
+            id,
+            ReturnType::Primitive(Primitive::Void),
+            &[JValue::Long(session), JValue::Int(slot), JValue::Object(obj)],
+        );
+    }
+}
+
+/// 收割已回收的弱化槽位，返回 (lambda id, 槽位) 对。
+pub fn handle_collect_weak(env: &mut JNIEnv, session: i64) -> Vec<(usize, i32)> {
+    let Some((c, id)) = bridge(env, "handleCollectWeak", "(J)[J") else {
+        return Vec::new();
+    };
+    let Ok(JValueOwned::Object(arr)) = call_static_raw(
+        env,
+        &c.bridge,
+        id,
+        ReturnType::Object,
+        &[JValue::Long(session)],
+    ) else {
+        return Vec::new();
+    };
+    let arr = unsafe { JLongArray::from_raw(arr.as_raw()) };
+    let len = env.get_array_length(&arr).unwrap_or(0) as usize;
+    let mut buf = vec![0i64; len];
+    if len > 0 && env.get_long_array_region(&arr, 0, &mut buf).is_err() {
+        return Vec::new();
+    }
+    buf.chunks_exact(2)
+        .map(|p| (p[0] as usize, p[1] as i32))
+        .collect()
+}
+
+/// 会话结束时清掉它的句柄表（整表丢弃，不再逐个归还）。
+pub fn handle_destroy(env: &mut JNIEnv, session: i64) {
+    // 会话可能在错误正抛回 Java 的途中释放（最后一个入口退出）：挂起异常先摘下来，
+    // 清完表再放回去，不能在有挂起异常时做静态调用。
+    let pending = match env.exception_occurred() {
+        Ok(e) if !e.is_null() => {
+            let _ = env.exception_clear();
+            Some(e)
+        }
+        _ => None,
+    };
+    if let Some((c, id)) = bridge(env, "handleDestroy", "(J)V") {
+        let _ = call_static_raw(
+            env,
+            &c.bridge,
+            id,
+            ReturnType::Primitive(Primitive::Void),
+            &[JValue::Long(session)],
+        );
+    }
+    let _ = take_exception_quiet(env, "handleDestroy");
+    if let Some(e) = pending {
+        let _ = env.throw(e);
+    }
+    HANDLE_CHUNKS.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.0 == session {
+            *c = (0, Vec::new());
+        }
+    });
+}
+
+/// 取第 `n` 块的数组引用并缓存到本线程。
+fn handle_chunk(env: &mut JNIEnv, session: i64, n: usize) -> Option<GlobalRef> {
+    let arr = call_bridge(
+        env,
+        "handleChunk",
+        "(JI)Ljava/lang/Object;",
+        &[JValue::Long(session), JValue::Int(n as i32)],
+        "handleChunk",
+    )
+    .ok()?;
+    let g = env.new_global_ref(&arr).ok();
+    let _ = env.exception_clear();
+    g
+}
+
+/// 从句柄表读出对象（局部引用，只在当前局部帧内有效）。
+fn handle_load<'local>(env: &mut JNIEnv<'local>, session: i64, slot: i32) -> JObject<'local> {
+    let n = (slot >> HANDLE_CHUNK_SHIFT) as usize;
+    let raw = HANDLE_CHUNKS.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.0 != session {
+            *c = (session, Vec::new());
+        }
+        if c.1.len() <= n {
+            c.1.resize(n + 1, None);
+        }
+        if c.1[n].is_none() {
+            c.1[n] = handle_chunk(env, session, n);
+        }
+        c.1[n].as_ref().map(|g| g.as_raw())
+    });
+    match raw {
+        Some(raw) => {
+            // SAFETY: 块数组仍由本线程缓存持有，调用期间不会被释放。
+            let arr = unsafe { JObjectArray::from_raw(raw) };
+            env.get_object_array_element(&arr, slot & ((1 << HANDLE_CHUNK_SHIFT) - 1))
+                .unwrap_or_else(|_| JObject::null())
+        }
+        None => JObject::null(),
     }
 }
 
 impl ObjRef {
+    /// 把局部引用登记进当前会话的句柄表。
+    pub fn from_local(env: &mut JNIEnv, obj: &JObject) -> Result<ObjRef, String> {
+        let session = current_session();
+        let slot = handle_alloc(env, session, obj)?;
+        Ok(ObjRef {
+            inner: Rc::new(ObjInner {
+                kind: Cell::new(RefKind::Handle { session, slot }),
+                global: RefCell::new(None),
+                hook: RefCell::new(None),
+                weak: Cell::new(false),
+            }),
+        })
+    }
+
+    /// 当前局部帧内的对象引用；只能在 [`scoped`] 帧内使用。
+    ///
+    /// 弱化的槽位经 Kotlin 读取；对象已被回收时按 lambda id 重建代理，不返回 null。
+    pub fn load<'local>(&self, env: &mut JNIEnv<'local>) -> JObject<'local> {
+        match self.inner.kind.get() {
+            RefKind::Handle { session, slot } => {
+                if !self.inner.weak.get() {
+                    return handle_load(env, session, slot);
+                }
+                let Some((id, Some(class))) = self
+                    .inner
+                    .hook
+                    .borrow()
+                    .as_ref()
+                    .map(|h| (h.id, h.class.clone()))
+                else {
+                    return JObject::null();
+                };
+                match handle_get(env, session, slot) {
+                    Some(o) => o,
+                    None => match make_proxy_raw(env, session, id as i64, &class) {
+                        Ok(o) => {
+                            handle_set(env, session, slot, &o);
+                            self.inner.weak.set(false);
+                            o
+                        }
+                        Err(_) => JObject::null(),
+                    },
+                }
+            }
+            RefKind::Global => self
+                .inner
+                .global
+                .borrow()
+                .as_ref()
+                .map(global_obj)
+                .unwrap_or_else(JObject::null),
+        }
+    }
+
+    /// 把句柄槽位改成弱持有：之后 Java 不再强持有这个代理，没人用时可被回收；
+    /// Rust 仍持有这个引用期间槽位不变。只对脚本 lambda 的代理有效。
+    pub fn weaken(&self, env: &mut JNIEnv) {
+        let RefKind::Handle { session, slot } = self.inner.kind.get() else {
+            return;
+        };
+        let Some((id, class)) = self.inner.hook.borrow().as_ref().map(|h| (h.id, h.class.clone())) else {
+            return;
+        };
+        if class.is_none() || self.inner.weak.get() {
+            return;
+        }
+        handle_weaken(env, session, slot, id as i64);
+        self.inner.weak.set(true);
+    }
+
+    /// 全局引用副本；对象需要跨帧长期持有时用。
+    pub fn to_global(&self, env: &mut JNIEnv) -> Result<GlobalRef, String> {
+        if let RefKind::Global = self.inner.kind.get() {
+            if let Some(g) = self.inner.global.borrow().as_ref() {
+                return Ok(GlobalRef::clone(g));
+            }
+        }
+        let obj = self.load(env);
+        if obj.is_null() {
+            return Err("Java object is no longer available".into());
+        }
+        let r = env.new_global_ref(&obj);
+        let _ = env.exception_clear();
+        r.map_err(|e| format!("new_global_ref: {e}"))
+    }
+
     /// 给 lambda 代理挂上释放钩子，之后所有克隆共享同一个钩子。
-    pub fn with_proxy_hook(mut self, id: usize) -> ObjRef {
-        self.hook = Some(Arc::new(ProxyHook { id }));
+    /// `class` 是代理接口的全名，重建代理时用；方法引用的标记对象传 `None`。
+    pub fn with_proxy_hook(self, id: usize, class: Option<String>) -> ObjRef {
+        *self.inner.hook.borrow_mut() = Some(ProxyHook { id, class });
         self
     }
 
     /// 这是脚本 lambda 的代理时返回其 lambda id。
     pub fn proxy_id(&self) -> Option<usize> {
-        self.hook.as_ref().map(|h| h.id)
+        self.inner.hook.borrow().as_ref().map(|h| h.id)
+    }
+
+    /// 指向同一个对象的 `ObjRef` 个数（含自己）。
+    pub fn ref_count(&self) -> usize {
+        Rc::strong_count(&self.inner)
     }
 
     /// 帧里共有 `in_frame` 个 `Value` 指向这个代理时，帧外是否还有持有者。
     pub fn proxy_held_outside(&self, in_frame: usize) -> bool {
-        self.hook
-            .as_ref()
-            .is_some_and(|h| Arc::strong_count(h) > in_frame)
+        self.inner.hook.borrow().is_some() && Rc::strong_count(&self.inner) > in_frame
     }
 }
 
@@ -226,14 +585,14 @@ fn clear_session_subclasses(session: i64) {
 
 /// 注册一个方法引用，返回其负 id（`-1` 表示第 0 条）。
 ///
-/// 目标是脚本实例或 Java 对象时按对象身份 + 方法名去重；其它目标（如类引用）
-/// 没有稳定身份，每次都新建。
-pub fn register_method_ref(target: Value, name: String) -> i64 {
+/// 脚本实例按实例身份 + 方法名去重；Java 对象没有稳定身份（同一个对象每次回到脚本
+/// 都是新槽位），按方法名分组后用 `IsSameObject` 与已登记的目标比对去重；
+/// 其它目标（如类引用）每次都新建。
+pub fn register_method_ref(env: &mut JNIEnv, target: Value, name: String) -> i64 {
     // 注册表按裸指针记身份并长期持有该值，代理进表后按逃逸处理。
     pin_proxy(&target);
     let ident = match &target {
         Value::ScriptObj(r) => Some(Rc::as_ptr(r) as *const u8 as usize),
-        Value::Obj(g) => Some(g.as_raw() as usize),
         _ => None,
     };
     with_registry(|r| {
@@ -246,6 +605,15 @@ pub fn register_method_ref(target: Value, name: String) -> i64 {
             r.method_refs.push((SharedValue(target), name));
             r.method_ref_index.insert(key, id);
             return id;
+        }
+        if let Value::Obj(cur) = &target {
+            let hit = r.method_refs.iter().position(|(t, n)| match &t.0 {
+                Value::Obj(g) => n == &name && same_object(env, g, cur),
+                _ => false,
+            });
+            if let Some(i) = hit {
+                return -(i as i64) - 1;
+            }
         }
         let id = -(r.method_refs.len() as i64) - 1;
         r.method_refs.push((SharedValue(target), name));
@@ -307,15 +675,16 @@ pub fn clear_throwable() {
 /// 把脚本 `throw` 的对象保留为最近一次错误的异常实体。
 /// 抛的不是对象（字符串、数字等）时必须清掉之前残留的实体：那可能是某次被吞掉的
 /// Java 调用错误留下的，不清的话外层 catch 会把它绑到变量上，而不是脚本抛出的值。
-pub fn keep_throwable(v: &Value) {
+pub fn keep_throwable(env: &mut JNIEnv, v: &Value) {
     // 异常实体会经 JNI 抛给 Java，代理一旦走到这里就按逃逸处理。
     pin_proxy(v);
-    LAST_THROWABLE.with(|c| {
-        *c.borrow_mut() = match v {
-            Value::Obj(g) => Some(GlobalRef::clone(g)),
-            _ => None,
-        };
-    });
+    // 异常实体要跨调用保留，单独建一个全局引用，不依赖句柄表。
+    let g = scoped(env, 4, |env| match v {
+        Value::Obj(g) => g.to_global(env),
+        _ => Err(String::new()),
+    })
+    .ok();
+    LAST_THROWABLE.with(|c| *c.borrow_mut() = g);
 }
 
 /// 放回一个之前取出的异常对象（资源关闭时恢复 body 的异常）。
@@ -951,7 +1320,7 @@ pub fn to_java<'local>(env: &mut JNIEnv<'local>, v: &Value) -> Result<JObject<'l
         // 值离开 Rust 交给 Java：代理一旦传出去就可能被 Java 长期持有并回调。
         Value::Obj(g) => {
             pin_proxy(v);
-            Ok(global_obj(g))
+            Ok(g.load(env))
         }
         // 脚本 lambda 转成 Java 侧标记对象，由 JavaBridge 在需要时生成接口代理
         Value::Lambda(c) => {
@@ -962,7 +1331,7 @@ pub fn to_java<'local>(env: &mut JNIEnv<'local>, v: &Value) -> Result<JObject<'l
         }
         // 方法引用同样转成标记对象，用负 id 区分
         Value::MethodRef(target, name) => {
-            let id = register_method_ref((**target).clone(), name.clone());
+            let id = register_method_ref(env, (**target).clone(), name.clone());
             lambda_handle(env, current_session(), id)
         }
         // Class 字面量尽量还原成真实的 java.lang.Class，避免 Java 侧收到 null
@@ -976,7 +1345,7 @@ pub fn to_java<'local>(env: &mut JNIEnv<'local>, v: &Value) -> Result<JObject<'l
                 return Ok(JObject::null());
             }
             Ok(match class_object_inner(env, name) {
-                Ok(Value::Obj(g)) => global_obj(&g),
+                Ok(Value::Obj(g)) => g.load(env),
                 _ => JObject::null(),
             })
         }
@@ -1090,7 +1459,10 @@ pub fn to_java<'local>(env: &mut JNIEnv<'local>, v: &Value) -> Result<JObject<'l
                     let elem_class = elem.as_deref().filter(|e| is_class(env, e));
                     let arr = match elem_class {
                         Some(name) => match class_object_inner(env, name) {
-                            Ok(Value::Obj(g)) => env.new_object_array(n, &*g, JObject::null()),
+                            Ok(Value::Obj(g)) => {
+                                let cls: JClass = g.load(env).into();
+                                env.new_object_array(n, &cls, JObject::null())
+                            }
                             _ => env.new_object_array(n, "java/lang/Object", JObject::null()),
                         },
                         None => env.new_object_array(n, "java/lang/Object", JObject::null()),
@@ -1854,10 +2226,7 @@ fn from_java_kind(env: &mut JNIEnv, kind: Kind, obj: JObject) -> Result<Value, S
 }
 
 fn as_object(env: &mut JNIEnv, obj: &JObject) -> Result<Value, String> {
-    let g = env
-        .new_global_ref(obj)
-        .map_err(|e| format!("failed to retain the Java reference: {e}"))?;
-    Ok(Value::Obj(g.into()))
+    ObjRef::from_local(env, obj).map(Value::Obj)
 }
 
 pub fn new_instance(env: &mut JNIEnv, class: &str, args: &[Value]) -> Result<Value, String> {
@@ -2021,7 +2390,7 @@ fn fast_instance(
         return None;
     }
     let f = fast_ids(env)?;
-    let obj = global_obj(g);
+    let obj = g.load(env);
     let ctx = Ctx::Pair("invoke ", method);
     if env.is_instance_of(&obj, &f.sb).unwrap_or(false) {
         match (method, args) {
@@ -2860,11 +3229,11 @@ pub const LAZY_PRIM_ARRAY_ELEMS: i32 = 4096;
 /// `v` 是否是没展开的 Java 数组。
 pub fn is_java_array(env: &mut JNIEnv, v: &Value) -> bool {
     match v {
-        Value::Obj(g) => {
-            // SAFETY: `g` 是全局引用，在 `v` 存活期间一直有效，这里只借用不释放。
-            let obj = unsafe { JObject::from_raw(g.as_raw()) };
-            object_kind(env, &obj) == Kind::Array
-        }
+        Value::Obj(g) => scoped(env, 4, |env| {
+            let obj = g.load(env);
+            Ok(object_kind(env, &obj) == Kind::Array)
+        })
+        .unwrap_or(false),
         _ => false,
     }
 }
@@ -2876,26 +3245,36 @@ fn raw_array_len(env: &JNIEnv, obj: &JObject) -> Option<i32> {
     env.get_array_length(&arr).ok()
 }
 
-fn java_array_obj(v: &Value) -> Result<GlobalRef, String> {
+/// 没展开的 Java 数组本身（局部引用，只能在当前局部帧内使用）。
+fn java_array_obj<'local>(env: &mut JNIEnv<'local>, v: &Value) -> Result<JObject<'local>, String> {
     match v {
-        Value::Obj(g) if !g.is_null() => Ok(GlobalRef::clone(g)),
+        Value::Obj(g) => {
+            let obj = g.load(env);
+            if obj.is_null() {
+                Err("java.lang.NullPointerException: array is null".to_string())
+            } else {
+                Ok(obj)
+            }
+        }
         _ => Err("java.lang.NullPointerException: array is null".to_string()),
     }
 }
 
 /// 没展开的 Java 数组的长度；不是数组时返回 `None`。
-pub fn java_array_len(env: &JNIEnv, v: &Value) -> Option<i64> {
+pub fn java_array_len(env: &mut JNIEnv, v: &Value) -> Option<i64> {
     let Value::Obj(g) = v else { return None };
-    // SAFETY: 同 `is_java_array`。
-    let obj = unsafe { JObject::from_raw(g.as_raw()) };
-    raw_array_len(env, &obj).map(|n| n as i64)
+    scoped(env, 4, |env| {
+        let obj = g.load(env);
+        Ok(raw_array_len(env, &obj).map(|n| n as i64))
+    })
+    .ok()
+    .flatten()
 }
 
 /// 读没展开的 Java 数组的一个元素（`java.lang.reflect.Array.get`）。
 pub fn java_array_get(env: &mut JNIEnv, v: &Value, n: i64) -> Result<Value, String> {
     scoped(env, 16, |env| {
-        let arr = java_array_obj(v)?;
-        let obj = unsafe { JObject::from_raw(arr.as_raw()) };
+        let obj = java_array_obj(env, v)?;
         check_array_index(env, &obj, n)?;
         let cls = class_ref(env, "java.lang.reflect.Array").ok_or("java.lang.reflect.Array not found")?;
         let mid = env
@@ -2928,8 +3307,7 @@ fn check_array_index(env: &mut JNIEnv, obj: &JObject, n: i64) -> Result<(), Stri
 /// 参数按组件类型换成对应的基本类型值。
 pub fn java_array_set(env: &mut JNIEnv, v: &Value, n: i64, val: &Value) -> Result<(), String> {
     scoped(env, 16, |env| {
-        let arr = java_array_obj(v)?;
-        let obj = unsafe { JObject::from_raw(arr.as_raw()) };
+        let obj = java_array_obj(env, v)?;
         check_array_index(env, &obj, n)?;
         let cls = class_ref(env, "java.lang.reflect.Array").ok_or("java.lang.reflect.Array not found")?;
         // 基本类型数组的组件类型名不带 `[]`（`byte`），统一成 `byte[]` 形式再分派。
@@ -2975,9 +3353,13 @@ pub fn java_array_set(env: &mut JNIEnv, v: &Value, n: i64, val: &Value) -> Resul
     })
 }
 
-/// 判断两个 Java 引用是否指向同一个对象（bsh 的 `==` 语义）。
-pub fn same_object(env: &JNIEnv, a: &GlobalRef, b: &GlobalRef) -> bool {
-    env.is_same_object(a.as_obj(), b.as_obj()).unwrap_or(false)
+/// 判断两个 Java 对象是否是同一个对象（bsh 的 `==` 语义）。
+pub fn same_object(env: &mut JNIEnv, a: &ObjRef, b: &ObjRef) -> bool {
+    scoped(env, 4, |env| {
+        let (a, b) = (a.load(env), b.load(env));
+        Ok(env.is_same_object(&a, &b).unwrap_or(false))
+    })
+    .unwrap_or(false)
 }
 
 pub fn set_field(
@@ -3362,9 +3744,9 @@ pub fn lock_monitor(env: &mut JNIEnv, v: &Value) -> Result<Option<GlobalRef>, St
 
 fn lock_monitor_inner(env: &mut JNIEnv, v: &Value) -> Result<Option<GlobalRef>, String> {
     match v {
-        Value::Obj(g) => Ok(Some(GlobalRef::clone(g))),
+        Value::Obj(g) => Ok(Some(g.to_global(env)?)),
         Value::ClassRef(name) if !name.starts_with('@') => match class_object_inner(env, name) {
-            Ok(Value::Obj(g)) => Ok(Some(GlobalRef::clone(&g))),
+            Ok(Value::Obj(g)) => Ok(Some(g.to_global(env)?)),
             _ => Ok(None),
         },
         _ => Ok(None),
@@ -3462,8 +3844,19 @@ fn make_proxy_inner(
     id: i64,
     class: &str,
 ) -> Result<Value, String> {
+    let proxy = make_proxy_raw(env, session, id, class)?;
+    from_java_inner(env, proxy)
+}
+
+/// 只建代理对象（局部引用），不登记句柄表。
+fn make_proxy_raw<'local>(
+    env: &mut JNIEnv<'local>,
+    session: i64,
+    id: i64,
+    class: &str,
+) -> Result<JObject<'local>, String> {
     let name = new_string(env, class)?;
-    let ret = call_bridge(
+    call_bridge(
         env,
         "makeProxy",
         SIG_MAKE_PROXY,
@@ -3473,8 +3866,7 @@ fn make_proxy_inner(
             JValue::Object(&name),
         ],
         Ctx::Pair("create a proxy for ", class),
-    )?;
-    from_java_inner(env, ret)
+    )
 }
 
 /// 生成（或复用缓存的）父类子类并实例化。

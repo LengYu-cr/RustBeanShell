@@ -34,6 +34,25 @@ android {
                 "proguard-rules.pro",
             )
         }
+        // 性能对比专用：与 release 一样不可调试（CheckJNI 关闭），
+        // 但并入 debug 源集里的自检接收器，用来在真机上跑耗时用例。
+        create("bench") {
+            isMinifyEnabled = false
+            signingConfig = signingConfigs.getByName("debug")
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro",
+            )
+            matchingFallbacks += listOf("release")
+        }
+    }
+
+    sourceSets {
+        getByName("bench") {
+            java.srcDir("src/debug/java")
+            kotlin.srcDir("src/debug/java")
+            manifest.srcFile("src/debug/AndroidManifest.xml")
+        }
     }
 
     compileOptions {

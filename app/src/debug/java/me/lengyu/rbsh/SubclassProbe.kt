@@ -723,6 +723,18 @@ class SubclassProbe : BroadcastReceiver() {
             val ok = if (want == "<timing>") c == 0 else if (want.startsWith("<")) c != 0 && err.toString().contains(want.substring(1)) else c == 0 && o == want
             results.add("perf-fast32 want=[$want] ok=$ok code=$c out=[$o] err=[${err.toString().trim().take(160)}]")
         }
+        // 性能 2.3：Java 返回对象存进变量时的耗时（毫秒），各跑两次看稳定性
+        val ht23 = listOf(
+            "perf-ht-new" to "long t23 = System.nanoTime(); for (int i = 0; i < 200000; i++) { Object o = new Object(); } print((System.nanoTime() - t23) / 1000000);",
+            "perf-ht-get" to "import java.util.ArrayList; ArrayList<Object> ht23 = new ArrayList<>(); ht23.add(new Object()); long t23 = System.nanoTime(); for (int i = 0; i < 200000; i++) { Object o = ht23.get(0); } print((System.nanoTime() - t23) / 1000000);"
+        )
+        for (round in 1..2) {
+            for ((name, script) in ht23) {
+                out.setLength(0); err.setLength(0)
+                val c = me.lengyu.rbsh.engine.NativeBsh.eval(handle, script)
+                results.add("$name-$round ok=${c == 0} code=$c out=[${out.toString().trim()}] err=[${err.toString().trim().take(160)}]")
+            }
+        }
         // P-13：省略返回类型的方法带类型形参、`sealed` / `yield` 作普通名字、十六进制浮点的报错
         val p13 = arrayOf(
             "add13(int a, int b) { return a + b; } print(add13(2, 3));" to "5",
@@ -1292,6 +1304,56 @@ class SubclassProbe : BroadcastReceiver() {
                 f();
                 keep.run();
                 """.trimIndent()
+            ),
+            // LP-8：6 万个代理全部交给 Java，每个都逃逸；不能溢出、不能崩，最后一个仍可回调。
+            Case(
+                "lambda-lp8-60k-escaped-in-loop",
+                listOf("esc-loop:60000:1"),
+                """
+                int hits = 0;
+                java.util.List list = new java.util.ArrayList();
+                for (int i = 0; i < 60000; i++) {
+                    Runnable r = () -> { hits++; };
+                    list.add(r);
+                }
+                ((Runnable) list.get(59999)).run();
+                print("esc-loop:" + list.size() + ":" + hits);
+                """.trimIndent()
+            ),
+            // LP-9：交给 Java 的代理被回收后，仍被别的闭包持有的那一帧里读到它要能重建。
+            Case(
+                "lambda-lp9-rebuild-after-gc",
+                listOf("rebuild-ran", "rebuild-done"),
+                """
+                java.util.List list = new java.util.ArrayList();
+                Runnable keep = null;
+                void f() {
+                    Runnable r = () -> { print("rebuild-ran"); };
+                    Runnable a = () -> { r.run(); };
+                    list.add(r);
+                    keep = a;
+                }
+                f();
+                list.clear();
+                System.gc();
+                """.trimIndent(),
+                second = "keep.run(); print(\"rebuild-done\");"
+            ),
+            // LP-10：Java 一直持有的代理，GC 之后（含跨 eval）仍可回调。
+            Case(
+                "lambda-lp10-held-by-java-after-gc",
+                listOf("held:7", "held:3"),
+                """
+                java.util.List list = new java.util.ArrayList();
+                for (int i = 0; i < 100; i++) {
+                    int n = i;
+                    Runnable r = () -> { print("held:" + n); };
+                    list.add(r);
+                }
+                System.gc();
+                ((Runnable) list.get(7)).run();
+                """.trimIndent(),
+                second = "((Runnable) list.get(3)).run();"
             ),
             // ───── Java 重载匹配 ─────
             // OL-1：null 实参不能配给基本类型形参，append(null) 走 append(String)。

@@ -984,7 +984,7 @@ fn lambda_text(c: &Rc<Closure>) -> String {
     format!("<lambda: ({})>", params.join(","))
 }
 
-fn eq_values(env: &JNIEnv, l: &Value, r: &Value) -> bool {
+fn eq_values(env: &mut JNIEnv, l: &Value, r: &Value) -> bool {
     match (l, r) {
         (Value::Null, Value::Null) => true,
         (Value::Null, _) | (_, Value::Null) => false,
@@ -1578,7 +1578,7 @@ impl Session {
         if self.scopes.is_empty() {
             self.scopes.push(new_scope());
         }
-        self.pop_scopes_to(1);
+        self.pop_scopes_to(1, None);
         self.scope_floors.clear();
         self.this_stack.clear();
         self.class_stack.clear();
@@ -3091,7 +3091,7 @@ impl Session {
             .map_err(|e| format!("{e}\n    at {owner}.<init>()"));
         self.class_stack.pop();
         self.this_stack.pop();
-        self.pop_scope();
+        self.pop_scope(env);
         self.scope_floors.pop();
         self.leave();
         match r? {
@@ -3202,7 +3202,7 @@ impl Session {
             .map_err(|e| format!("{e}\n    at {owner}.{}()", m.name));
         self.class_stack.pop();
         self.this_stack.pop();
-        self.pop_scope();
+        self.pop_scope(env);
         self.scope_floors.pop();
         self.leave();
         match r? {
@@ -3236,7 +3236,7 @@ impl Session {
             .map_err(|e| format!("{e}\n    at {owner}.{}()", m.name));
         self.class_stack.pop();
         self.this_stack.pop();
-        self.pop_scope();
+        self.pop_scope(env);
         self.scope_floors.pop();
         self.leave();
         match r? {
@@ -3267,7 +3267,7 @@ impl Session {
             .exec_list(env, &f.body)
             .map_err(|e| format!("{e}\n    at {}()", f.name));
         self.this_stack.pop();
-        self.pop_scope();
+        self.pop_scope(env);
         self.scope_floors.pop();
         self.leave();
         match r? {
@@ -3530,7 +3530,7 @@ impl Session {
                 Err(e) => Err(e),
             },
         };
-        self.pop_scopes_to(1);
+        self.pop_scopes_to(1, Some(&mut *env));
         self.scopes.extend(saved_tail);
         self.this_stack = saved_this;
         self.class_stack = saved_class;
@@ -3542,7 +3542,11 @@ impl Session {
     /// 闭包持有帧、帧又持有代理，代理的引用计数永远到不了零，钩子不会触发。
     /// 只有捕获这一帧的闭包恰好就是帧里存着代理的那些（没有别的闭包能再读到它）时，
     /// 才把这些绑定清掉；否则一律保留，宁可多留。
-    fn pop_scope(&mut self) {
+    fn pop_scope(&mut self, env: &mut JNIEnv) {
+        self.pop_scope_inner(Some(env));
+    }
+
+    fn pop_scope_inner(&mut self, env: Option<&mut JNIEnv>) {
         let Some(frame) = self.scopes.pop() else {
             return;
         };
@@ -3597,6 +3601,30 @@ impl Session {
             })
         };
         if survives {
+            // 帧只被闭包保住时，弱化已逃逸、且只被这一帧持有的代理：Java 不再持有它之后
+            // 可以回收，eval 结束时 Rust 据此释放闭包和这一帧（见 collect_weak_lambdas）。
+            // 被帧外变量持有的代理不弱化，避免脚本变量读到的代理对象被换成重建的新对象。
+            let weak: Vec<crate::java::ObjRef> = {
+                let s = frame.borrow();
+                s.entries()
+                    .filter_map(|(_, v)| match v {
+                        Value::Obj(g) => {
+                            let id = g.proxy_id()?;
+                            let in_frame = s
+                                .entries()
+                                .filter(|(_, x)| matches!(x, Value::Obj(x) if x.proxy_id() == Some(id)))
+                                .count();
+                            (self.pinned_lambdas.contains(&id) && !g.proxy_held_outside(in_frame))
+                                .then(|| g.clone())
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            };
+            let Some(env) = env else { return };
+            for g in weak {
+                g.weaken(env);
+            }
             return;
         }
         let dropped: Vec<Value> = {
@@ -3610,9 +3638,9 @@ impl Session {
     }
 
     /// 从栈顶弹到只剩 `keep` 帧，每一帧都走 [`Self::pop_scope`]。
-    fn pop_scopes_to(&mut self, keep: usize) {
+    fn pop_scopes_to(&mut self, keep: usize, mut env: Option<&mut JNIEnv>) {
         while self.scopes.len() > keep {
-            self.pop_scope();
+            self.pop_scope_inner(env.as_deref_mut());
         }
     }
 
@@ -3680,8 +3708,8 @@ impl Session {
                 return Err(format!("cannot instantiate a subclass of {full}"));
             }
         };
-        // 匿名继承类的实例句柄，不是 lambda 代理。
-        inst.borrow_mut().java_handle = Some(GlobalRef::clone(&handle));
+        // 匿名继承类的实例句柄，不是 lambda 代理；要跨调用长期持有，取全局引用。
+        inst.borrow_mut().java_handle = Some(handle.to_global(env)?);
         java::bind_subclass_instance(token, &inst);
         // 字段初始化表达式在 `this` 指向新实例的作用域里求值。
         let inits: Vec<FieldDef> = def
@@ -3899,7 +3927,7 @@ impl Session {
     fn exec_block(&mut self, env: &mut JNIEnv, stmts: &[Stmt]) -> Rt {
         self.scopes.push(new_scope());
         let r = self.exec_list(env, stmts);
-        self.pop_scope();
+        self.pop_scope(env);
         r
     }
 
@@ -4084,7 +4112,7 @@ impl Session {
                 self.lambdas.insert(c.id as usize, c.clone());
                 c.id
             }
-            Value::MethodRef(t, n) => java::register_method_ref((**t).clone(), n.clone()),
+            Value::MethodRef(t, n) => java::register_method_ref(env, (**t).clone(), n.clone()),
             _ => return None,
         };
         let proxy = match java::make_proxy(env, java::current_session(), id, full) {
@@ -4098,7 +4126,10 @@ impl Session {
         // 闭包捕获的作用域帧会存进这个代理，登记表 → 闭包 → 帧 → 代理的环靠
         // 代理的 Rust 引用计数来收尾：最后一个 Value 释放时闭包出表。
         match proxy {
-            Value::Obj(g) => Some(Value::Obj(g.with_proxy_hook(id as usize))),
+            Value::Obj(g) => Some(Value::Obj(g.with_proxy_hook(
+                id as usize,
+                matches!(v, Value::Lambda(_)).then(|| full.to_string()),
+            ))),
             other => Some(other),
         }
     }
@@ -4109,6 +4140,49 @@ impl Session {
             return None;
         }
         self.lambdas.remove(&id)
+    }
+
+    /// eval 结束：Java 已回收的弱化代理，其闭包出表，闭包保住的帧随之释放。
+    ///
+    /// 只在「代理所在的帧只被这个闭包持有、帧里的代理引用也没被别处拿走」时释放：
+    /// 否则帧还会留着，脚本仍可能读到该变量并重建代理，闭包必须留在表里。
+    pub fn collect_weak_lambdas(&mut self, env: &mut JNIEnv) {
+        let pairs = java::handle_collect_weak(env, java::current_session());
+        for (id, _slot) in pairs {
+            self.pinned_lambdas.remove(&id);
+            let releasable = self
+                .lambdas
+                .get(&id)
+                .is_some_and(|c| self.proxy_frame_only_held_by(id, c));
+            if releasable {
+                drop(self.lambdas.remove(&id));
+            }
+        }
+    }
+
+    /// 闭包 `c` 捕获的帧里存着代理 `id` 的那（几）帧，是否都只被 `c` 自己持有，
+    /// 且帧里的代理引用计数为 1（没有变量在帧外拿着它）。
+    fn proxy_frame_only_held_by(&self, id: usize, c: &Rc<Closure>) -> bool {
+        let mut found = false;
+        for f in &c.captured {
+            let only = {
+                let s = f.borrow();
+                let mut only = true;
+                for (_, v) in s.entries() {
+                    if let Value::Obj(g) = v {
+                        if g.proxy_id() == Some(id) {
+                            found = true;
+                            only &= g.ref_count() == 1;
+                        }
+                    }
+                }
+                only
+            };
+            if found {
+                return only && Rc::strong_count(f) == 1;
+            }
+        }
+        found
     }
 
     /// 读取顶层脚本变量（顶层 `this.x` 使用）。
@@ -4243,8 +4317,7 @@ impl Session {
                 let class_obj = java::to_java(env, v)?;
                 let id = java::register_script_obj(rc);
                 let proxy = java::script_proxy_for_class(env, id, &class_obj)?;
-                let g = env.new_global_ref(proxy).map_err(|e| e.to_string())?;
-                return Ok(Value::Obj(g.into()));
+                return Ok(Value::Obj(java::ObjRef::from_local(env, &proxy)?));
             }
         }
         let class = self.class_name_of(env, v)?;
@@ -4278,8 +4351,7 @@ impl Session {
     ) -> Result<Value, String> {
         let id = java::register_script_obj(rc);
         let proxy = java::script_proxy(env, id, class)?;
-        let g = env.new_global_ref(proxy).map_err(|e| e.to_string())?;
-        Ok(Value::Obj(g.into()))
+        Ok(Value::Obj(java::ObjRef::from_local(env, &proxy)?))
     }
 
     /// 写入顶层脚本变量；变量已声明时按声明类型收口。
@@ -4339,7 +4411,7 @@ impl Session {
             } => {
                 self.scopes.push(new_scope());
                 let r = self.exec_for(env, init, cond, update, body, None);
-                self.pop_scope();
+                self.pop_scope(env);
                 r
             }
             Stmt::ForEach {
@@ -4373,7 +4445,7 @@ impl Session {
             Stmt::Throw(e) => {
                 let v = self.eval(env, e)?;
                 // 保留异常对象，让 catch 绑定真实 Throwable。
-                java::keep_throwable(&v);
+                java::keep_throwable(env, &v);
                 Err(self.stringify(env, &v))
             }
             Stmt::Assert { cond, message } => {
@@ -4425,7 +4497,7 @@ impl Session {
                 } => {
                     self.scopes.push(new_scope());
                     let r = self.exec_for(env, init, cond, update, body, Some(label));
-                    self.pop_scope();
+                    self.pop_scope(env);
                     r
                 }
                 Stmt::ForEach {
@@ -4691,7 +4763,7 @@ impl Session {
                 None => self.declare_last(name, item),
             }
             let r = self.exec_stmt(env, body);
-            self.pop_scope();
+            self.pop_scope(env);
             match classify(r?, label) {
                 LoopAction::Next => {}
                 LoopAction::Break => return Ok(Flow::Normal),
@@ -4729,7 +4801,7 @@ impl Session {
                 None => self.declare_last(name, item),
             }
             let r = self.exec_stmt(env, body);
-            self.pop_scope();
+            self.pop_scope(env);
             match classify(r?, label) {
                 LoopAction::Next => {}
                 LoopAction::Break => return Ok(Flow::Normal),
@@ -4802,7 +4874,7 @@ impl Session {
             };
             // close 抛出的异常实体：Java 异常留在 LAST_THROWABLE 里，脚本错误按消息合成。
             let exc = java::take_throwable().or_else(|| match synth_throwable(env, &e) {
-                Some(Value::Obj(g)) => Some(GlobalRef::clone(&g)),
+                Some(Value::Obj(g)) => g.to_global(env).ok(),
                 _ => None,
             });
             match primary {
@@ -4853,7 +4925,7 @@ impl Session {
                         self.declare_last(&c.var, exc.clone());
                     }
                     let r = self.exec_list(env, &c.body);
-                    self.pop_scope();
+                    self.pop_scope(env);
                     result = r;
                     break;
                 }
@@ -4863,7 +4935,11 @@ impl Session {
                 // 否则外层只能按消息重建，自定义异常没有 `(String)` 构造器时会退化成
                 // 别的类型，`catch (IOException e)` 就此匹配不上。
                 match &exc {
-                    Value::Obj(g) => java::put_throwable(GlobalRef::clone(g)),
+                    // 异常实体要放回 LAST_THROWABLE 跨调用保留，取全局引用。
+                    Value::Obj(g) => match g.to_global(env) {
+                        Ok(g) => java::put_throwable(g),
+                        Err(_) => java::clear_throwable(),
+                    },
                     _ => java::clear_throwable(),
                 }
             }
@@ -4873,12 +4949,12 @@ impl Session {
             match fr {
                 Ok(Flow::Normal) => {}
                 other => {
-                    self.pop_scope();
+                    self.pop_scope(env);
                     return other;
                 }
             }
         }
-        self.pop_scope();
+        self.pop_scope(env);
         result
     }
 
@@ -4928,7 +5004,7 @@ impl Session {
             }
             i += 1;
         }
-        self.pop_scope();
+        self.pop_scope(env);
         result
     }
 
@@ -4962,7 +5038,7 @@ impl Session {
                                 } else {
                                     self.eval(env, e)?
                                 };
-                                eq_values(&*env, subj, &lv)
+                                eq_values(&mut *env, subj, &lv)
                             }
                             SwitchLabel::Null => matches!(subj, Value::Null),
                             SwitchLabel::NullDefault => {
@@ -5006,7 +5082,7 @@ impl Session {
     ) -> Result<bool, String> {
         self.scopes.push(Rc::new(RefCell::new(bindings.clone())));
         let r = self.eval(env, guard);
-        self.pop_scope();
+        self.pop_scope(env);
         Ok(r?.truthy())
     }
 
@@ -5088,7 +5164,7 @@ impl Session {
         };
         self.scopes.push(Rc::new(RefCell::new(bindings)));
         let result = self.eval_switch_sections(env, sections, start);
-        self.pop_scope();
+        self.pop_scope(env);
         result
     }
 
@@ -6502,7 +6578,7 @@ impl Session {
                                                 .get(c)
                                                 .cloned()
                                                 .unwrap_or(Value::Null);
-                                            if !eq_values(&*env, &a, &b) {
+                                            if !eq_values(&mut *env, &a, &b) {
                                                 ok = false;
                                                 break;
                                             }
@@ -7192,7 +7268,7 @@ impl Session {
                 (target as *const Value as usize as i64 as i32) as i64,
             )),
             "equals" => Ok(Value::Bool(match vals.first() {
-                Some(Value::MethodRef(t, n)) => n == ref_name && eq_values(&*env, target, t),
+                Some(Value::MethodRef(t, n)) => n == ref_name && eq_values(&mut *env, target, t),
                 _ => false,
             })),
             _ => Err(method_not_found(env, LAMBDA_MARKER_CLASS, name, vals)),
@@ -7551,8 +7627,8 @@ impl Session {
                 let b = self.stringify(env, r);
                 Ok(Value::Str(format!("{a}{b}").into()))
             }
-            BinOp::Eq => Ok(Value::Bool(eq_values(&*env, l, r))),
-            BinOp::Ne => Ok(Value::Bool(!eq_values(&*env, l, r))),
+            BinOp::Eq => Ok(Value::Bool(eq_values(&mut *env, l, r))),
+            BinOp::Ne => Ok(Value::Bool(!eq_values(&mut *env, l, r))),
             BinOp::And => Ok(Value::Bool(l.truthy() && r.truthy())),
             BinOp::Or => Ok(Value::Bool(l.truthy() || r.truthy())),
             BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge => {

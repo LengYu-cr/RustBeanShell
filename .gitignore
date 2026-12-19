@@ -10,3 +10,15 @@ captures/
 *.jks
 *.keystore
 native/rbsh/target/
+
+# 打包产物 / 本地归档，不入库
+*.zip
+*.apk
+*.aab
+*.log
+dist/
+source/
+官方bsh/
+ui-design/
+.DS_Store
+Thumbs.db

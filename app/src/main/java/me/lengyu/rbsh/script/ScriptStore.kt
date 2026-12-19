@@ -59,6 +59,34 @@ class ScriptStore(context: Context) {
         return file
     }
 
+    /** 重命名 / 移动脚本；目标已存在或名字非法时失败。 */
+    fun rename(oldName: String, newName: String): Result<File> = runCatching {
+        val source = requireNotNull(find(oldName)) { "脚本不存在：$oldName" }
+        val target = requireNotNull(resolve(newName)) { "非法脚本名：$newName" }
+        require(!target.exists() || target == source) { "名称已存在" }
+        target.parentFile?.mkdirs()
+        check(source.renameTo(target)) { "重命名失败" }
+        pruneEmptyDirs(source.parentFile)
+        target
+    }
+
+    fun delete(name: String): Boolean {
+        val file = find(name) ?: return false
+        val ok = file.delete()
+        if (ok) pruneEmptyDirs(file.parentFile)
+        return ok
+    }
+
+    /** 删除脚本后清掉空掉的包目录。 */
+    private fun pruneEmptyDirs(dir: File?) {
+        var d = dir
+        while (d != null && d != root && d.listFiles()?.isEmpty() == true) {
+            val parent = d.parentFile
+            d.delete()
+            d = parent
+        }
+    }
+
     /** 旧版本用 .bsh：升级后把根目录下的旧文件一次性改名，内容不动。 */
     fun migrateLegacy() {
         val olds = root.listFiles { f -> f.isFile && f.name.endsWith(LEGACY_EXTENSION) } ?: return
