@@ -41,6 +41,7 @@ pub fn parse_with_lines(
         cols,
         block_lines: std::collections::HashMap::new(),
         static_lines_tmp: Vec::new(),
+        type_edits: Vec::new(),
         paren_pairs: std::collections::HashMap::new(),
     };
     let mut stmts = Vec::new();
@@ -198,6 +199,9 @@ struct Parser {
     block_lines: std::collections::HashMap<usize, Vec<usize>>,
     /// 当前类体里各个 static 块的语句行号，类体解析完后按拼接地址登记。
     static_lines_tmp: Vec<usize>,
+    /// `eat_type_open` / `eat_type_close` 原地拆分 `<<` / `>>` / `>>>` 时改写的
+    /// token：下标 → 原始 token。试探性的类型解析失败回退时按它撤销，见 `backtrack`。
+    type_edits: Vec<(usize, Tok)>,
 }
 
 /// 语句 / 类体的最大嵌套层数。
@@ -268,6 +272,8 @@ impl Parser {
     fn enter_limit(&mut self, limit: usize) -> Result<(), String> {
         self.depth += 1;
         if self.depth > limit {
+            // 报错后保持计数平衡。
+            self.depth -= 1;
             return Err("expression nesting too deep".to_string());
         }
         Ok(())
@@ -339,6 +345,9 @@ impl Parser {
 
     fn expect(&mut self, p: P) -> Result<(), String> {
         if self.eat(p) {
+            Ok(())
+        } else if p == P::Semi && self.at_end() {
+            // 脚本末尾的表达式 / 声明可以不带分号（BeanShell 的 eval("1 + 2") 依赖这一点）。
             Ok(())
         } else {
             Err(self.err(format!("expected {:?}, found {:?}", p, self.peek())))
@@ -552,11 +561,26 @@ impl Parser {
                 true
             }
             Tok::P(P::Shl) => {
-                self.tokens[self.pos].tok = Tok::P(P::Lt);
+                self.split_type_tok(self.pos, Tok::P(P::Lt));
                 true
             }
             _ => false,
         }
+    }
+
+    /// 把下标 `k` 的 token 原地改成 `to`，并记下原值供回退。
+    fn split_type_tok(&mut self, k: usize, to: Tok) {
+        let old = std::mem::replace(&mut self.tokens[k].tok, to);
+        self.type_edits.push((k, old));
+    }
+
+    /// 回退到 `pos`，并撤销 `keep` 之后对 token 流的原地改写。
+    fn backtrack(&mut self, pos: usize, keep: usize) {
+        while self.type_edits.len() > keep {
+            let (k, old) = self.type_edits.pop().unwrap();
+            self.tokens[k].tok = old;
+        }
+        self.pos = pos;
     }
 
     /// 消费一个泛型闭括号（`>>` / `>>>` 会被拆开）。
@@ -567,11 +591,11 @@ impl Parser {
                 true
             }
             Tok::P(P::Shr) => {
-                self.tokens[self.pos].tok = Tok::P(P::Gt);
+                self.split_type_tok(self.pos, Tok::P(P::Gt));
                 true
             }
             Tok::P(P::ShrU) => {
-                self.tokens[self.pos].tok = Tok::P(P::Shr);
+                self.split_type_tok(self.pos, Tok::P(P::Shr));
                 true
             }
             _ => false,
@@ -580,6 +604,14 @@ impl Parser {
 
     /// 解析完整类型：保留泛型实参与数组维度。
     fn parse_type(&mut self) -> Result<TypeRef, String> {
+        // `List<List<List<…>>>` 经泛型参数递归，计入深度预算。
+        self.enter_limit(MAX_PARSE_DEPTH)?;
+        let r = self.parse_type_with_dims();
+        self.leave();
+        r
+    }
+
+    fn parse_type_with_dims(&mut self) -> Result<TypeRef, String> {
         let mut t = self.parse_type_without_dims()?;
         let brackets = self.skip_brackets();
         self.pos += brackets;
@@ -945,12 +977,20 @@ impl Parser {
         }
         if self.is_decl_start() {
             let decl_start = self.pos;
+            let edits = self.type_edits.len();
             match self.parse_decl(true, Vec::new()) {
                 Ok(s) => return Ok(s),
                 // `a < b && c > d;` 会被误判成泛型声明 `a<b && c> d`。
                 // 仅当解析以「泛型实参表没闭合」失败时才退回去按表达式语句解析，
                 // 其它声明错误照常上报，避免把真正的笔误吞成更费解的报错。
-                Err(e) if e.contains("unclosed generic argument list") => self.pos = decl_start,
+                // `a < b >> c;` 的实参表能闭合（`>>` 被拆成一个 `>`），但紧接着
+                // 就在剩下的 `>` 上报错：出错位置正好是被拆分的 token，同样回退。
+                Err(e) if e.contains("unclosed generic argument list") => {
+                    self.backtrack(decl_start, edits)
+                }
+                Err(_) if self.type_edits.last().map_or(false, |(k, _)| *k == self.pos) => {
+                    self.backtrack(decl_start, edits)
+                }
                 Err(e) => return Err(e),
             }
         }
@@ -1144,6 +1184,13 @@ impl Parser {
             let s = self.parse_statement()?;
             return Ok(vec![s]);
         }
+        // 与 Java 一致：箭头后只能是表达式、块或 throw，单独一个 `;` 不合法
+        // （冒号形式 `case 1: ;` 才允许空语句）。
+        if self.check(P::Semi) {
+            return Err(self.err(
+                "unexpected statement in case: expected an expression, block or throw statement after '->'",
+            ));
+        }
         let e = self.parse_expr()?;
         self.expect(P::Semi)?;
         Ok(vec![Stmt::Expr(e)])
@@ -1173,11 +1220,7 @@ impl Parser {
                 Some(self.parse_expr()?)
             };
             self.expect(P::Semi)?;
-            let update = if self.check(P::RParen) {
-                None
-            } else {
-                Some(self.parse_expr()?)
-            };
+            let update = self.parse_for_update()?;
             self.expect(P::RParen)?;
             let body = Box::new(self.parse_statement()?);
             return Ok(Stmt::For {
@@ -1193,6 +1236,7 @@ impl Parser {
             self.skip_annotations();
             self.skip_modifiers();
             let ty_start = self.pos;
+            let edits = self.type_edits.len();
             let mut elem_ty = self.parse_type()?;
             let name = self.expect_ident()?;
             let brackets = self.skip_brackets();
@@ -1210,7 +1254,7 @@ impl Parser {
                     body,
                 });
             }
-            self.pos = ty_start;
+            self.backtrack(ty_start, edits);
             let init = self.parse_decl(false, Vec::new())?;
             self.expect(P::Semi)?;
             let cond = if self.check(P::Semi) {
@@ -1219,11 +1263,7 @@ impl Parser {
                 Some(self.parse_expr()?)
             };
             self.expect(P::Semi)?;
-            let update = if self.check(P::RParen) {
-                None
-            } else {
-                Some(self.parse_expr()?)
-            };
+            let update = self.parse_for_update()?;
             self.expect(P::RParen)?;
             let body = Box::new(self.parse_statement()?);
             return Ok(Stmt::For {
@@ -1234,7 +1274,7 @@ impl Parser {
             });
         }
 
-        // 无类型 for-each：`for (x : xs)`——bsh 允许省略元素类型声明。
+        // 无类型初始化：`for (a = 0; ...)`，或逗号分隔的多个表达式 `for (a = 0, b = 10; ...)`。
         let init_expr = self.parse_expr()?;
         if self.check(P::Colon) {
             let name = match &init_expr {
@@ -1252,6 +1292,10 @@ impl Parser {
                 body,
             });
         }
+        let mut init_stmts = vec![Stmt::Expr(init_expr)];
+        while self.eat(P::Comma) {
+            init_stmts.push(Stmt::Expr(self.parse_expr()?));
+        }
         self.expect(P::Semi)?;
         let cond = if self.check(P::Semi) {
             None
@@ -1259,19 +1303,30 @@ impl Parser {
             Some(self.parse_expr()?)
         };
         self.expect(P::Semi)?;
-        let update = if self.check(P::RParen) {
-            None
-        } else {
-            Some(self.parse_expr()?)
-        };
+        let update = self.parse_for_update()?;
         self.expect(P::RParen)?;
         let body = Box::new(self.parse_statement()?);
         Ok(Stmt::For {
-            init: Some(Box::new(Stmt::Expr(init_expr))),
+            init: Some(Box::new(Stmt::Block(init_stmts))),
             cond,
             update,
             body,
         })
+    }
+
+    /// `for` 的更新段：逗号分隔的多个表达式，每轮按顺序求值。
+    fn parse_for_update(&mut self) -> Result<Vec<Expr>, String> {
+        let mut list = Vec::new();
+        if self.check(P::RParen) {
+            return Ok(list);
+        }
+        loop {
+            list.push(self.parse_expr()?);
+            if !self.eat(P::Comma) {
+                break;
+            }
+        }
+        Ok(list)
     }
 
     fn parse_try(&mut self) -> Result<Stmt, String> {
@@ -1429,13 +1484,15 @@ impl Parser {
                 if typed_param {
                     self.skip_annotations();
                     self.skip_modifiers();
-                    let ty = self.parse_type()?;
+                    let mut ty = self.parse_type()?;
                     if self.eat(P::Ellipsis) {
                         varargs = true;
                         varargs_at = Some(params.len());
                     }
                     let n = self.expect_ident()?;
-                    self.pos += self.skip_brackets();
+                    let dims = self.skip_brackets() / 2;
+                    self.pos += dims * 2;
+                    ty.dims += dims;
                     params.push(Param { name: n.into(), ty: Rc::new(ty) });
                 } else {
                     let n = self.expect_ident()?;
@@ -1485,7 +1542,10 @@ impl Parser {
         }
         self.expect(P::RBrace)?;
         // 记下每条语句的起始行，按语句列表的缓冲区地址关联（见 `block_lines`）。
-        self.block_lines.insert(stmts.as_ptr() as usize, lines);
+        // 空列表的 `as_ptr()` 是悬垂地址，所有空块共用一个键，不登记。
+        if !stmts.is_empty() {
+            self.block_lines.insert(stmts.as_ptr() as usize, lines);
+        }
         Ok(stmts)
     }
 
@@ -1497,6 +1557,14 @@ impl Parser {
     }
 
     fn parse_assignment(&mut self) -> Result<Expr, String> {
+        // 右结合的 `a = b = c = ...` 每层都递归，同样计入深度预算。
+        self.enter_limit(MAX_EXPR_DEPTH)?;
+        let r = self.parse_assignment_inner();
+        self.leave();
+        r
+    }
+
+    fn parse_assignment_inner(&mut self) -> Result<Expr, String> {
         let lhs = self.parse_ternary()?;
         let op = match self.peek() {
             Tok::P(P::Assign) => Some(None),
@@ -1525,6 +1593,13 @@ impl Parser {
     }
 
     fn parse_ternary(&mut self) -> Result<Expr, String> {
+        self.enter_limit(MAX_EXPR_DEPTH)?;
+        let r = self.parse_ternary_inner();
+        self.leave();
+        r
+    }
+
+    fn parse_ternary_inner(&mut self) -> Result<Expr, String> {
         let cond = self.parse_binary(0)?;
         if self.eat(P::Question) {
             let a = self.parse_ternary()?;
@@ -1599,6 +1674,14 @@ impl Parser {
     }
 
     fn parse_unary(&mut self) -> Result<Expr, String> {
+        // `!!!!!…x`、`- - - -x` 这类一元运算符链不经 parse_expr，这里单独计入深度预算。
+        self.enter_limit(MAX_EXPR_DEPTH)?;
+        let r = self.parse_unary_inner();
+        self.leave();
+        r
+    }
+
+    fn parse_unary_inner(&mut self) -> Result<Expr, String> {
         if self.check(P::LParen) {
             if let Some(cast) = self.try_parse_cast()? {
                 return Ok(cast);
@@ -1618,8 +1701,9 @@ impl Parser {
             self.pos += 2;
             return Ok(Expr::Int(i32::MIN as i64));
         }
-        // `-9223372036854775808L` 同理：lexer 用 i64::MIN 标记这个超上限的字面量。
-        if self.check(P::Minus) && matches!(self.peek_at(1), Tok::Long(v) if *v == i64::MIN) {
+        // `-9223372036854775808L` 同理：lexer 把这个超上限的字面量发成 `LongMinPending`，
+        // 只有这里（一元负号之后）把它折叠成 `Long::MIN`，别的位置一律报错。
+        if self.check(P::Minus) && matches!(self.peek_at(1), Tok::LongMinPending) {
             self.pos += 2;
             return Ok(Expr::Long(i64::MIN));
         }
@@ -1848,6 +1932,7 @@ impl Parser {
                 self.pos += 1;
                 Ok(Expr::Long(v))
             }
+            Tok::LongMinPending => Err(self.err("integer number too large")),
             Tok::Float(v) => {
                 self.pos += 1;
                 Ok(Expr::Float(v))
@@ -2156,13 +2241,15 @@ impl Parser {
             loop {
                 self.skip_annotations();
                 self.skip_modifiers();
-                let ty = self.parse_type()?;
+                let mut ty = self.parse_type()?;
                 if self.eat(P::Ellipsis) {
                     varargs = true;
                     varargs_at = Some(params.len());
                 }
                 let n = self.expect_ident()?;
-                self.pos += self.skip_brackets();
+                let dims = self.skip_brackets() / 2;
+                self.pos += dims * 2;
+                ty.dims += dims;
                 params.push(Param { name: n.into(), ty: Rc::new(ty) });
                 if !self.eat(P::Comma) {
                     break;
@@ -2506,6 +2593,7 @@ impl Parser {
 
             // 带返回类型的方法，或字段
             let save = self.pos;
+            let edits = self.type_edits.len();
             if let Ok(ty) = self.parse_type() {
                 if matches!(self.peek(), Tok::Ident(_)) {
                     let member_name = self.expect_ident()?;
@@ -2548,7 +2636,7 @@ impl Parser {
                     continue;
                 }
             }
-            self.pos = save;
+            self.backtrack(save, edits);
 
             // 无返回类型的方法
             if matches!(self.peek(), Tok::Ident(_)) && matches!(self.peek_at(1), Tok::P(P::LParen))

@@ -1278,7 +1278,7 @@ impl<'a, 'local> Ctx<'a, 'local> {
                 if let Some(c) = cond {
                     self.infer(c)?;
                 }
-                if let Some(u) = update {
+                for u in update {
                     self.infer(u)?;
                 }
                 let r = self.check_stmt(body);

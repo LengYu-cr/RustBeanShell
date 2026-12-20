@@ -6,6 +6,10 @@ pub enum Tok {
     Int(i64),
     /// 带 `L` 后缀的整数字面量（long）。
     Long(i64),
+    /// 十进制 `9223372036854775808L`：超出 long 上限，只有紧跟在一元 `-` 后才合法。
+    /// lexer 发这个待定标记，只有 `parse_unary` 把 `-` 与它一起折叠成 `Long::MIN`；
+    /// 出现在别的位置（`a - 9223372036854775808L`、裸字面量）由 parser 报错。
+    LongMinPending,
     /// 浮点字面量，按 Java 的 double 精度保存。
     Float(f64),
     /// 带 `f`/`F` 后缀的浮点字面量（float）。
@@ -107,7 +111,7 @@ pub fn tokenize_with_cols(src: &str) -> Result<(Vec<Token>, Vec<usize>), String>
     let chars: Vec<char> = src.chars().collect();
     let mut line_starts: Vec<usize> = vec![0];
     for (k, c) in chars.iter().enumerate() {
-        if *c == '\n' {
+        if *c == '\n' || (*c == '\r' && chars.get(k + 1) != Some(&'\n')) {
             line_starts.push(k + 1);
         }
     }
@@ -119,11 +123,15 @@ pub fn tokenize_with_cols(src: &str) -> Result<(Vec<Token>, Vec<usize>), String>
     let mut ws_before = false;
     // 当前 token 首字符的下标，用来算列号。
     let mut tok_start = 0usize;
+    // 报错位置前缀：当前 token 首字符的行和列。
+    macro_rules! at { () => {
+        format!("line {} col {}", line, tok_start - line_starts[line_starts.partition_point(|&s| s <= tok_start) - 1] + 1)
+    } }
 
     while i < chars.len() {
         tok_start = i;
         let c = chars[i];
-        if c == '\n' {
+        if c == '\n' || (c == '\r' && chars.get(i + 1) != Some(&'\n')) {
             line += 1;
             i += 1;
             ws_before = true;
@@ -139,7 +147,7 @@ pub fn tokenize_with_cols(src: &str) -> Result<(Vec<Token>, Vec<usize>), String>
             let n = chars[i + 1];
             if n == '/' {
                 i += 2;
-                while i < chars.len() && chars[i] != '\n' {
+                while i < chars.len() && chars[i] != '\n' && chars[i] != '\r' {
                     i += 1;
                 }
                 ws_before = true;
@@ -149,7 +157,7 @@ pub fn tokenize_with_cols(src: &str) -> Result<(Vec<Token>, Vec<usize>), String>
                 i += 2;
                 let mut closed = false;
                 while i + 1 < chars.len() {
-                    if chars[i] == '\n' {
+                    if chars[i] == '\n' || (chars[i] == '\r' && chars.get(i + 1) != Some(&'\n')) {
                         line += 1;
                     }
                     if chars[i] == '*' && chars[i + 1] == '/' {
@@ -161,7 +169,7 @@ pub fn tokenize_with_cols(src: &str) -> Result<(Vec<Token>, Vec<usize>), String>
                     i += 1;
                 }
                 if !closed {
-                    return Err(format!("Parse error at line {line}: Unclosed block comment"));
+                    return Err(format!("Parse error at {}: Unclosed block comment", at!()));
                 }
                 ws_before = true;
                 continue;
@@ -198,7 +206,7 @@ pub fn tokenize_with_cols(src: &str) -> Result<(Vec<Token>, Vec<usize>), String>
                     raw.push('\\');
                     i += 1;
                     if i < chars.len() {
-                        if chars[i] == '\n' {
+                        if chars[i] == '\n' || (chars[i] == '\r' && chars.get(i + 1) != Some(&'\n')) {
                             line += 1;
                         }
                         raw.push(chars[i]);
@@ -206,17 +214,17 @@ pub fn tokenize_with_cols(src: &str) -> Result<(Vec<Token>, Vec<usize>), String>
                     }
                     continue;
                 }
-                if chars[i] == '\n' {
+                if chars[i] == '\n' || (chars[i] == '\r' && chars.get(i + 1) != Some(&'\n')) {
                     line += 1;
                 }
                 raw.push(chars[i]);
                 i += 1;
             }
             if !closed {
-                return Err(format!("Parse error at line {start_line}: Unclosed text block"));
+                return Err(format!("Parse error at {}: Unclosed text block", at!()));
             }
             let text = strip_text_block(&raw);
-            let text = unescape_text_block(&text)?;
+            let text = unescape_text_block(&text, &at!())?;
             push_tok(&mut out, &mut cols, &mut ws_before, tok_start, &line_starts, Token {
                 ws_before: false,
                 tok: Tok::Str(text),
@@ -237,15 +245,14 @@ pub fn tokenize_with_cols(src: &str) -> Result<(Vec<Token>, Vec<usize>), String>
                     closed = true;
                     break;
                 }
-                if ch == '\n' {
-                    line += 1;
-                }
                 // Java 的字符串字面量不能跨行。漏写右引号时若继续往下扫，会吞到
                 // 下一行（甚至很远处）的引号，报错位置离真正的错误很远，所以直接报未闭合。
                 if ch == '\n' || ch == '\r' {
                     return Err(format!(
-                        "Parse error at line {start_line}: unclosed string literal"
-                    ));
+                        "Parse error at {}: unclosed string literal", at!()));
+                }
+                if ch == '\n' || (ch == '\r' && chars.get(i + 1) != Some(&'\n')) {
+                    line += 1;
                 }
                 if ch == '\\' {
                     i += 1;
@@ -260,7 +267,7 @@ pub fn tokenize_with_cols(src: &str) -> Result<(Vec<Token>, Vec<usize>), String>
                         'b' => s.push('\u{8}'),
                         'f' => s.push('\u{c}'),
                         '0'..='7' => {
-                            let (v, last) = read_octal_escape(&chars, i, line)?;
+                            let (v, last) = read_octal_escape(&chars, i, &at!())?;
                             s.push(v as char);
                             i = last;
                         }
@@ -269,15 +276,14 @@ pub fn tokenize_with_cols(src: &str) -> Result<(Vec<Token>, Vec<usize>), String>
                         '\'' => s.push('\''),
                         's' => s.push(' '),
                         'u' => {
-                            let (unit, last) = read_unicode_escape(&chars, i, line)?;
+                            let (unit, last) = read_unicode_escape(&chars, i, &at!())?;
                             i = push_code_unit(&mut s, &chars, unit, last);
                         }
                         // Java 对未知转义直接报编译错误，不能原样保留（否则 `"\101"` 这类
                         // 拼写错误会静默变成别的内容）。
                         _ => {
                             return Err(format!(
-                                "Parse error at line {line}: Illegal escape character: \\{e}"
-                            ))
+                                "Parse error at {}: Illegal escape character: \\{e}", at!()))
                         }
                     }
                     i += 1;
@@ -287,7 +293,7 @@ pub fn tokenize_with_cols(src: &str) -> Result<(Vec<Token>, Vec<usize>), String>
                 i += 1;
             }
             if !closed {
-                return Err(format!("Parse error at line {start_line}: Unclosed string literal"));
+                return Err(format!("Parse error at {}: Unclosed string literal", at!()));
             }
             push_tok(&mut out, &mut cols, &mut ws_before, tok_start, &line_starts, Token {
                 ws_before: false,
@@ -301,7 +307,7 @@ pub fn tokenize_with_cols(src: &str) -> Result<(Vec<Token>, Vec<usize>), String>
             let start_line = line;
             i += 1;
             if i >= chars.len() {
-                return Err(format!("Parse error at line {line}: Unclosed character literal"));
+                return Err(format!("Parse error at {}: Unclosed character literal", at!()));
             }
             // Java 的 char 是 16 位，允许孤立代理项（`'\uD800'`）；Rust 的 char 不行，
             // 所以字面量直接按 u16 保存，超出 BMP 才报错。
@@ -309,7 +315,7 @@ pub fn tokenize_with_cols(src: &str) -> Result<(Vec<Token>, Vec<usize>), String>
             if chars[i] == '\\' {
                 i += 1;
                 if i >= chars.len() {
-                    return Err(format!("Parse error at line {line}: Unclosed character literal"));
+                    return Err(format!("Parse error at {}: Unclosed character literal", at!()));
                 }
                 code = match chars[i] {
                     'n' => 10,
@@ -318,7 +324,7 @@ pub fn tokenize_with_cols(src: &str) -> Result<(Vec<Token>, Vec<usize>), String>
                     'b' => 8,
                     'f' => 12,
                     '0'..='7' => {
-                        let (v, last) = read_octal_escape(&chars, i, line)?;
+                        let (v, last) = read_octal_escape(&chars, i, &at!())?;
                         i = last;
                         v as u32
                     }
@@ -326,38 +332,25 @@ pub fn tokenize_with_cols(src: &str) -> Result<(Vec<Token>, Vec<usize>), String>
                     '\'' => 39,
                     '"' => 34,
                     'u' => {
-                        let mut hex = String::new();
-                        for _ in 0..4 {
-                            i += 1;
-                            if i < chars.len() {
-                                hex.push(chars[i]);
-                            } else {
-                                return Err(format!("Parse error at line {line}: Illegal unicode escape"));
-                            }
-                        }
-                        match u16::from_str_radix(&hex, 16) {
-                            Ok(v) => v as u32,
-                            Err(_) => {
-                                return Err(format!("Parse error at line {line}: Illegal unicode escape"))
-                            }
-                        }
+                        let (v, last) = read_unicode_escape(&chars, i, &at!())?;
+                        i = last;
+                        v as u32
                     }
                     other => {
                         return Err(format!(
-                            "Parse error at line {line}: Illegal escape character: \\{other}"
-                        ))
+                            "Parse error at {}: Illegal escape character: \\{other}", at!()))
                     }
                 };
             }
             i += 1;
             if i >= chars.len() || chars[i] != '\'' {
-                return Err(format!("Parse error at line {line}: Unclosed character literal"));
+                return Err(format!("Parse error at {}: Unclosed character literal", at!()));
             }
             i += 1;
             let ch = match u16::try_from(code) {
                 Ok(v) => v,
                 Err(_) => {
-                    return Err(format!("Parse error at line {line}: character literal out of range"))
+                    return Err(format!("Parse error at {}: character literal out of range", at!()))
                 }
             };
             push_tok(&mut out, &mut cols, &mut ws_before, tok_start, &line_starts, Token {
@@ -378,13 +371,13 @@ pub fn tokenize_with_cols(src: &str) -> Result<(Vec<Token>, Vec<usize>), String>
                 while i < chars.len() && (chars[i].is_ascii_hexdigit() || chars[i] == '_') {
                     i += 1;
                 }
+                check_underscores(&chars[hs..i], |c| c.is_ascii_hexdigit(), &at!())?;
                 let text: String = chars[hs..i].iter().filter(|ch| **ch != '_').collect();
                 // 十六进制浮点（`0x1p3`、`0x1.8p1`）不支持：单独报错，否则会被拆成
                 // 整数 `0x1` 加上标识符 `p3` / 小数 `.8p1`，报出不相干的错误。
                 if i < chars.len() && matches!(chars[i], '.' | 'p' | 'P') {
                     return Err(format!(
-                        "Parse error at line {start_line}: hexadecimal floating-point literals are not supported"
-                    ));
+                        "Parse error at {}: hexadecimal floating-point literals are not supported", at!()));
                 }
                 // 十六进制字面量可带 `L` 后缀；`0xFFFFFFFFFFFFFFFFL` 是 -1L。
                 let mut is_long = false;
@@ -393,7 +386,7 @@ pub fn tokenize_with_cols(src: &str) -> Result<(Vec<Token>, Vec<usize>), String>
                     i += 1;
                 }
                 let v = u64::from_str_radix(&text, 16)
-                    .map_err(|_| format!("Parse error at line {line}: Illegal hexadecimal number"))?;
+                    .map_err(|_| format!("Parse error at {}: Illegal hexadecimal number", at!()))?;
                 let tok = if is_long {
                     Tok::Long(v as i64)
                 } else {
@@ -401,8 +394,7 @@ pub fn tokenize_with_cols(src: &str) -> Result<(Vec<Token>, Vec<usize>), String>
                     // 超过 32 位在 Java 里同样是编译错误（`0x1FFFFFFFF` too large）。
                     if v > u32::MAX as u64 {
                         return Err(format!(
-                            "Parse error at line {line}: integer number too large"
-                        ));
+                            "Parse error at {}: integer number too large", at!()));
                     }
                     Tok::Int((v as u32) as i32 as i64)
                 };
@@ -419,6 +411,7 @@ pub fn tokenize_with_cols(src: &str) -> Result<(Vec<Token>, Vec<usize>), String>
                 while i < chars.len() && (chars[i] == '0' || chars[i] == '1' || chars[i] == '_') {
                     i += 1;
                 }
+                check_underscores(&chars[bs..i], |c| c == '0' || c == '1', &at!())?;
                 let text: String = chars[bs..i].iter().filter(|ch| **ch != '_').collect();
                 let mut is_long = false;
                 if i < chars.len() && matches!(chars[i], 'l' | 'L') {
@@ -426,13 +419,12 @@ pub fn tokenize_with_cols(src: &str) -> Result<(Vec<Token>, Vec<usize>), String>
                     i += 1;
                 }
                 let v = u64::from_str_radix(&text, 2)
-                    .map_err(|_| format!("Parse error at line {line}: Illegal binary number"))?;
+                    .map_err(|_| format!("Parse error at {}: Illegal binary number", at!()))?;
                 let tok = if is_long {
                     Tok::Long(v as i64)
                 } else if v > u32::MAX as u64 {
                     return Err(format!(
-                        "Parse error at line {line}: integer number too large"
-                    ));
+                        "Parse error at {}: integer number too large", at!()));
                 } else {
                     Tok::Int((v as u32) as i32 as i64)
                 };
@@ -442,6 +434,10 @@ pub fn tokenize_with_cols(src: &str) -> Result<(Vec<Token>, Vec<usize>), String>
                     line: start_line,
                 });
                 continue;
+            }
+            // 前导点（`.5`）：先消费它，再走下面的数字循环。
+            if is_float {
+                i += 1;
             }
             while i < chars.len() && (chars[i].is_ascii_digit() || chars[i] == '_') {
                 i += 1;
@@ -478,6 +474,8 @@ pub fn tokenize_with_cols(src: &str) -> Result<(Vec<Token>, Vec<usize>), String>
             // 数字分隔符 `_` 不参与解析；没有分隔符时直接借用原串，不再分配。
             let cleaned_owned: String;
             let cleaned: &str = if text_wo_suffix.contains('_') {
+                let raw: Vec<char> = text_wo_suffix.chars().collect();
+                check_underscores(&raw, |c| c.is_ascii_digit(), &at!())?;
                 cleaned_owned = text_wo_suffix.chars().filter(|c| *c != '_').collect();
                 &cleaned_owned
             } else {
@@ -489,59 +487,72 @@ pub fn tokenize_with_cols(src: &str) -> Result<(Vec<Token>, Vec<usize>), String>
             let parse_int = |s: &str| -> Result<i64, String> {
                 if is_octal {
                     if s.chars().any(|c| !c.is_ascii_digit() || c == '8' || c == '9') {
-                        return Err(format!("Parse error at line {line}: Illegal octal number {text}"));
+                        return Err(format!("Parse error at {}: Illegal octal number {text}", at!()));
                     }
                     i64::from_str_radix(s, 8)
-                        .map_err(|_| format!("Parse error at line {line}: Illegal integer {text}"))
+                        .map_err(|_| format!("Parse error at {}: Illegal integer {text}", at!()))
                 } else {
                     s.parse::<i64>()
-                        .map_err(|_| format!("Parse error at line {line}: Illegal integer {text}"))
+                        .map_err(|_| format!("Parse error at {}: Illegal integer {text}", at!()))
                 }
             };
             // `-9223372036854775808L` 是「一元负号 + 9223372036854775808L」的合法特例，
-            // 字面量本身超出 long 上限：按 u64 解析，前一个 token 是 `-` 时用 i64::MIN 标记
-            // 交给 parser 折叠，否则按 Java 报错。十六进制 / 二进制字面量不受此限。
+            // 字面量本身超出 long 上限：按 u64 解析，正好是 2^63 时发待定标记交给 parser
+            // 折叠（只有紧跟一元 `-` 才合法，二元减法后面出现要报错）。十六进制 / 二进制不受此限。
             let parse_long = |s: &str, octal: bool| -> Result<i64, String> {
-                if !octal {
-                    if let Ok(v) = s.parse::<u64>() {
-                        if v <= i64::MAX as u64 {
-                            return Ok(v as i64);
-                        }
-                        if v == i64::MIN as u64
-                            && matches!(out.last().map(|t| &t.tok), Some(Tok::P(P::Minus)))
-                        {
-                            return Ok(i64::MIN);
-                        }
+                // 八进制与十六进制一样可以写满 64 位，最高位为 1 就是负数：
+                // `01000000000000000000000L` 即 Long.MIN_VALUE，超过 64 位才报错。
+                if octal {
+                    if s.chars().any(|c| !('0'..='7').contains(&c)) {
+                        return Err(format!("Parse error at {}: Illegal octal number {text}", at!()));
                     }
-                    return Err(format!("Parse error at line {line}: integer number too large"));
+                    return u64::from_str_radix(s, 8)
+                        .map(|v| v as i64)
+                        .map_err(|_| format!("Parse error at {}: integer number too large", at!()));
                 }
-                parse_int(s)
+                if let Ok(v) = s.parse::<u64>() {
+                    if v <= i64::MAX as u64 {
+                        return Ok(v as i64);
+                    }
+                    if v == i64::MIN as u64 {
+                        return Ok(i64::MIN);
+                    }
+                }
+                Err(format!("Parse error at {}: integer number too large", at!()))
             };
             let tok = match suffix {
-                Some('l') => Tok::Long(parse_long(cleaned, is_octal)?),
+                Some('l') => {
+                    let v = parse_long(cleaned, is_octal)?;
+                    // 八进制的 Long.MIN_VALUE 字面量自身就是负数，不必等一元负号。
+                    if v == i64::MIN && !is_octal {
+                        Tok::LongMinPending
+                    } else {
+                        Tok::Long(v)
+                    }
+                }
                 // `f`/`F` 后缀是 float，`d`/`D` 后缀是 double（Java 语义）。
                 Some('f') => Tok::Float32(check_f32(
                     cleaned
                         .parse::<f32>()
-                        .map_err(|_| format!("Parse error at line {line}: Illegal floating-point number {text}"))?,
+                        .map_err(|_| format!("Parse error at {}: Illegal floating-point number {text}", at!()))?,
                     &text,
-                    line,
+                    &at!(),
                 )?),
                 Some('d') => Tok::Float(check_f64(
                     cleaned
                         .parse::<f64>()
-                        .map_err(|_| format!("Parse error at line {line}: Illegal floating-point number {text}"))?,
+                        .map_err(|_| format!("Parse error at {}: Illegal floating-point number {text}", at!()))?,
                     &text,
-                    line,
+                    &at!(),
                 )?),
                 _ => {
                     if is_float {
                         Tok::Float(check_f64(
                             cleaned
                                 .parse::<f64>()
-                                .map_err(|_| format!("Parse error at line {line}: Illegal floating-point number {text}"))?,
+                                .map_err(|_| format!("Parse error at {}: Illegal floating-point number {text}", at!()))?,
                             &text,
-                            line,
+                            &at!(),
                         )?)
                     } else {
                         let v = parse_int(cleaned)?;
@@ -552,15 +563,13 @@ pub fn tokenize_with_cols(src: &str) -> Result<(Vec<Token>, Vec<usize>), String>
                         if is_octal {
                             if v as u64 > u32::MAX as u64 {
                                 return Err(format!(
-                                    "Parse error at line {line}: integer number too large"
-                                ));
+                                    "Parse error at {}: integer number too large", at!()));
                             }
                             Tok::Int((v as u32) as i32 as i64)
                         } else {
                             if v > i32::MAX as i64 + 1 {
                                 return Err(format!(
-                                    "Parse error at line {line}: integer number too large"
-                                ));
+                                    "Parse error at {}: integer number too large", at!()));
                             }
                             Tok::Int(v)
                         }
@@ -697,7 +706,7 @@ pub fn tokenize_with_cols(src: &str) -> Result<(Vec<Token>, Vec<usize>), String>
             '?' => P::Question,
             ':' => P::Colon,
             '@' => P::At,
-            _ => return Err(format!("Parse error at line {line}: Illegal character '{c}'")),
+            _ => return Err(format!("Parse error at {}: Illegal character '{c}'", at!())),
         };
         push_tok(&mut out, &mut cols, &mut ws_before, tok_start, &line_starts, Token {
             ws_before: false,
@@ -749,7 +758,7 @@ fn strip_text_block(raw: &str) -> String {
 }
 
 /// 处理文本块中的转义（含 `\s` 与反斜杠行连接）。
-fn unescape_text_block(raw: &str) -> Result<String, String> {
+fn unescape_text_block(raw: &str, at: &str) -> Result<String, String> {
     let chars: Vec<char> = raw.chars().collect();
     let mut out = String::new();
     let mut i = 0usize;
@@ -788,7 +797,7 @@ fn unescape_text_block(raw: &str) -> Result<String, String> {
                 i += 1;
             }
             '0'..='7' => {
-                let (v, last) = read_octal_escape(&chars, i, 0)?;
+                let (v, last) = read_octal_escape(&chars, i, at)?;
                 out.push(v as char);
                 i = last + 1;
             }
@@ -819,7 +828,7 @@ fn unescape_text_block(raw: &str) -> Result<String, String> {
                 }
             }
             'u' => {
-                let (unit, last) = read_unicode_escape(&chars, i, 0)?;
+                let (unit, last) = read_unicode_escape(&chars, i, at)?;
                 i = push_code_unit(&mut out, &chars, unit, last) + 1;
             }
             other => {
@@ -832,10 +841,10 @@ fn unescape_text_block(raw: &str) -> Result<String, String> {
 
 /// 读取八进制转义（`\0`–`\377`），`i` 指向第一位数字，返回字节值和最后一位数字的位置。
 /// 与 Java 一致：最多 3 位；首位是 4–7 时超过 `\377`，最多 2 位。
-fn read_octal_escape(chars: &[char], i: usize, line: usize) -> Result<(u8, usize), String> {
+fn read_octal_escape(chars: &[char], i: usize, at: &str) -> Result<(u8, usize), String> {
     let digit = |k: usize| chars.get(k).and_then(|c| c.to_digit(8));
     let first = digit(i)
-        .ok_or_else(|| format!("Parse error at line {line}: Illegal escape character"))?;
+        .ok_or_else(|| format!("Parse error at {at}: Illegal escape character"))?;
     let max_len = if first < 4 { 3 } else { 2 };
     let mut v = first;
     let mut used = 1;
@@ -852,26 +861,26 @@ fn read_octal_escape(chars: &[char], i: usize, line: usize) -> Result<(u8, usize
 }
 
 /// 读取 `\uXXXX`，`i` 指向字母 `u`。返回码元和最后一个十六进制位的位置。
-fn read_unicode_escape(chars: &[char], mut i: usize, line: usize) -> Result<(u16, usize), String> {
+fn read_unicode_escape(chars: &[char], mut i: usize, at: &str) -> Result<(u16, usize), String> {
     let mut hex = String::new();
     for _ in 0..4 {
         i += 1;
         match chars.get(i) {
             Some(c) if c.is_ascii_hexdigit() => hex.push(*c),
-            _ => return Err(format!("Parse error at line {line}: Illegal unicode escape")),
+            _ => return Err(format!("Parse error at {at}: Illegal unicode escape")),
         }
     }
     Ok((u16::from_str_radix(&hex, 16).unwrap_or(0), i))
 }
 
-/// 把一个 UTF-16 码元写入字符串，`i` 指向该码元最后一个十六进制位。
-/// Java 字符串按 UTF-16 存，`\uD83D\uDE00` 是一对代理项；Rust 的 String 只能存完整字符，
-/// 所以高位代理后紧跟 `\u` 形式的低位代理时合并成一个字符。孤立代理项无法表示，
-/// 按 Java 编码器的做法替换成 U+FFFD。返回消费后的位置。
+/// 把一个 UTF-16 码元写入字符串（内部表示），`i` 指向该码元最后一个十六进制位。
+/// Java 字符串按 UTF-16 存，`\uD83D\uDE00` 是一对代理项，合并成一个字符。
+/// 孤立的代理项存成标记码点（见 `interp::SURR_BASE`），`"\uD800".length()` 仍是 1。
+/// 返回消费后的位置。
 fn push_code_unit(out: &mut String, chars: &[char], unit: u16, i: usize) -> usize {
     if (0xD800..0xDC00).contains(&unit) {
         if chars.get(i + 1) == Some(&'\\') && chars.get(i + 2) == Some(&'u') {
-            if let Ok((low, last)) = read_unicode_escape(chars, i + 2, 0) {
+            if let Ok((low, last)) = read_unicode_escape(chars, i + 2, "") {
                 if (0xDC00..0xE000).contains(&low) {
                     let cp = 0x10000 + (((unit - 0xD800) as u32) << 10) + (low - 0xDC00) as u32;
                     if let Some(c) = char::from_u32(cp) {
@@ -881,31 +890,40 @@ fn push_code_unit(out: &mut String, chars: &[char], unit: u16, i: usize) -> usiz
                 }
             }
         }
-        out.push('\u{FFFD}');
-        return i;
     }
-    match char::from_u32(unit as u32) {
-        Some(c) => out.push(c),
-        None => out.push('\u{FFFD}'),
-    }
+    crate::interp::push_unit(out, unit);
     i
 }
 
 /// Java 语义：非零浮点字面量溢出成无穷大是编译错误，而不是静默得到 `inf`。
-fn check_f64(v: f64, text: &str, line: usize) -> Result<f64, String> {
+/// Java 要求数字字面量里的 `_` 只能夹在两个数字之间（`1000_`、`0x_1`、`1_.0`、`1__0` 非法）。
+fn check_underscores(raw: &[char], digit: impl Fn(char) -> bool, at: &str) -> Result<(), String> {
+    for (k, &c) in raw.iter().enumerate() {
+        if c == '_' {
+            let between_digits =
+                k > 0 && k + 1 < raw.len() && digit(raw[k - 1]) && digit(raw[k + 1]);
+            if !between_digits {
+                return Err(format!("Parse error at {at}: Underscore must be between digits"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_f64(v: f64, text: &str, at: &str) -> Result<f64, String> {
     if v.is_infinite() {
         Err(format!(
-            "Parse error at line {line}: floating-point number too large: {text}"
+            "Parse error at {at}: floating-point number too large: {text}"
         ))
     } else {
         Ok(v)
     }
 }
 
-fn check_f32(v: f32, text: &str, line: usize) -> Result<f32, String> {
+fn check_f32(v: f32, text: &str, at: &str) -> Result<f32, String> {
     if v.is_infinite() {
         Err(format!(
-            "Parse error at line {line}: floating-point number too large: {text}"
+            "Parse error at {at}: floating-point number too large: {text}"
         ))
     } else {
         Ok(v)

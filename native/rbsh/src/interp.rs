@@ -1,9 +1,10 @@
 //! 树遍历解释器。
 
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use crate::java::ObjRef;
 use jni::objects::{GlobalRef, JObject};
@@ -117,8 +118,8 @@ impl Scope {
             s.ty = ty;
             return;
         }
-        if self.vars.contains_key(&name) {
-            self.vars.insert(name.clone(), v);
+        if let Some(slot) = self.vars.get_mut(&name) {
+            *slot = v;
             if let Some(ty) = ty {
                 self.tys.insert(name, ty);
             }
@@ -239,17 +240,29 @@ thread_local! {
         const { std::cell::Cell::new(std::ptr::null_mut()) };
 }
 
-/// 在当前线程上登记正在执行 eval 的会话，离开作用域时清除。
-pub struct SessionPtrGuard(());
+/// 在当前线程上登记正在执行脚本的会话，离开作用域时恢复成进入前的值。
+///
+/// 守卫可嵌套：eval 线程在 Java 回调里重入时，内层守卫退出后外层 eval 的登记仍在。
+pub struct SessionPtrGuard {
+    prev: *mut Session,
+}
 
 pub fn set_current_session(s: &mut Session) -> SessionPtrGuard {
-    SESSION_PTR.with(|p| p.set(s as *mut Session));
-    SessionPtrGuard(())
+    let prev = SESSION_PTR.with(|p| p.replace(s as *mut Session));
+    SessionPtrGuard { prev }
+}
+
+impl SessionPtrGuard {
+    /// 本入口的会话已被释放：进入前的登记若也指向它，就不能再恢复回去。
+    pub fn disarm(&mut self) {
+        self.prev = std::ptr::null_mut();
+    }
 }
 
 impl Drop for SessionPtrGuard {
     fn drop(&mut self) {
-        SESSION_PTR.with(|p| p.set(std::ptr::null_mut()));
+        let prev = self.prev;
+        SESSION_PTR.with(|p| p.set(prev));
     }
 }
 
@@ -287,19 +300,109 @@ pub fn lambda_value_by_id(id: i64) -> Option<Value> {
 }
 
 /// 拷贝语句列表，并把行号表里原地址的条目对应到新地址。
-fn clone_body_with_lines(
-    body: &LambdaBody,
-    table: &mut HashMap<usize, Vec<usize>>,
-) -> LambdaBody {
-    match body {
-        LambdaBody::Expr(e) => LambdaBody::Expr(e.clone()),
-        LambdaBody::Block(stmts) => {
-            let owned = stmts.clone();
-            if let Some(lines) = table.get(&(stmts.as_ptr() as usize)).cloned() {
-                table.insert(owned.as_ptr() as usize, lines);
+/// 语句列表深拷贝后，所有嵌套语句列表的缓冲区地址都变了。新旧两棵树结构相同，
+/// 对应着走一遍，把行号表里原地址的条目复制到新地址。表达式里的 lambda 不处理。
+fn remap_cloned_lines(
+    from: &[Stmt],
+    to: &[Stmt],
+    table: &HashMap<usize, Vec<usize>>,
+    out: &mut Vec<(usize, Vec<usize>)>,
+) {
+    if let Some(lines) = table.get(&(from.as_ptr() as usize)) {
+        out.push((to.as_ptr() as usize, lines.clone()));
+    }
+    for (a, b) in from.iter().zip(to) {
+        remap_stmt_lines(a, b, table, out);
+    }
+}
+
+fn remap_stmt_lines(
+    a: &Stmt,
+    b: &Stmt,
+    table: &HashMap<usize, Vec<usize>>,
+    out: &mut Vec<(usize, Vec<usize>)>,
+) {
+    match (a, b) {
+        (Stmt::Block(x), Stmt::Block(y)) => remap_cloned_lines(x, y, table, out),
+        (
+            Stmt::If {
+                then_branch: xt,
+                else_branch: xe,
+                ..
+            },
+            Stmt::If {
+                then_branch: yt,
+                else_branch: ye,
+                ..
+            },
+        ) => {
+            remap_stmt_lines(xt, yt, table, out);
+            if let (Some(x), Some(y)) = (xe, ye) {
+                remap_stmt_lines(x, y, table, out);
             }
-            LambdaBody::Block(owned)
         }
+        (Stmt::While { body: x, .. }, Stmt::While { body: y, .. })
+        | (Stmt::DoWhile { body: x, .. }, Stmt::DoWhile { body: y, .. })
+        | (Stmt::ForEach { body: x, .. }, Stmt::ForEach { body: y, .. })
+        | (Stmt::Labeled { body: x, .. }, Stmt::Labeled { body: y, .. })
+        | (Stmt::Synchronized { body: x, .. }, Stmt::Synchronized { body: y, .. }) => {
+            remap_stmt_lines(x, y, table, out)
+        }
+        (Stmt::For { init: xi, body: xb, .. }, Stmt::For { init: yi, body: yb, .. }) => {
+            if let (Some(x), Some(y)) = (xi, yi) {
+                remap_stmt_lines(x, y, table, out);
+            }
+            remap_stmt_lines(xb, yb, table, out);
+        }
+        (
+            Stmt::Try {
+                body: xb,
+                catches: xc,
+                finally: xf,
+                ..
+            },
+            Stmt::Try {
+                body: yb,
+                catches: yc,
+                finally: yf,
+                ..
+            },
+        ) => {
+            remap_stmt_lines(xb, yb, table, out);
+            for (x, y) in xc.iter().zip(yc) {
+                remap_cloned_lines(&x.body, &y.body, table, out);
+            }
+            if let (Some(x), Some(y)) = (xf, yf) {
+                remap_stmt_lines(x, y, table, out);
+            }
+        }
+        (Stmt::Switch { sections: xs, .. }, Stmt::Switch { sections: ys, .. }) => {
+            for (x, y) in xs.iter().zip(ys) {
+                let xb = match x {
+                    SwitchSection::Case { body, .. } => body,
+                    SwitchSection::Default { body, .. } => body,
+                };
+                let yb = match y {
+                    SwitchSection::Case { body, .. } => body,
+                    SwitchSection::Default { body, .. } => body,
+                };
+                remap_cloned_lines(xb, yb, table, out);
+            }
+        }
+        (Stmt::Func(x), Stmt::Func(y)) => remap_cloned_lines(&x.body, &y.body, table, out),
+        (Stmt::Class(x), Stmt::Class(y)) => {
+            remap_cloned_lines(&x.static_init, &y.static_init, table, out);
+            for (xi, yi) in x.instance_init.iter().zip(&y.instance_init) {
+                remap_cloned_lines(&xi.body, &yi.body, table, out);
+            }
+            for (xm, ym) in x.methods.iter().zip(&y.methods) {
+                remap_cloned_lines(&xm.body, &ym.body, table, out);
+            }
+            for (xc, yc) in x.ctors.iter().zip(&y.ctors) {
+                remap_cloned_lines(&xc.body, &yc.body, table, out);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -445,6 +548,14 @@ enum LoopAction {
 
 pub struct Session {
     host: GlobalRef,
+    /// 会话在 Java 侧的唯一键（句柄表、lambda / 脚本回调标记都用它）。
+    ///
+    /// 不能用 `Box::into_raw` 的裸地址：会话释放后分配器可能把同一地址分给新会话，
+    /// 旧会话留在别的线程上的句柄块缓存、待归还的槽位、逃逸的回调标记会全部串到新会话上。
+    key: i64,
+    /// 自检钩子开关：宿主是 debug 包里的 `ScriptProbe` 时打开（release 包没有这个类）。
+    /// 打开后脚本可以调用 `__rbsh_panic()` 主动触发一次 Rust panic。
+    pub(crate) probe_hooks: bool,
     scopes: Vec<Rc<RefCell<ScopeMap>>>,
     /// 顶层函数支持重载：同名函数按形参签名区分。
     funcs: HashMap<String, Rc<Vec<Rc<FuncDef>>>>,
@@ -487,6 +598,10 @@ pub struct Session {
     /// 或绑定在脚本对象 / 匿名接口实例上（实例存活期间随时可能再为同一 id 建代理）。
     /// 只有 `proxy_for` 为脚本 lambda 建的代理才按 Kotlin 侧的 `WeakReference` 回收。
     pinned_lambdas: HashSet<usize>,
+    /// 匿名接口类实例的弱引用，按类名分组。每次 `new Iface() {...}` 都会往 `classes`
+    /// 登记一个新的 `$anonN` 类定义；实例全部销毁后由 `prune_anon_classes` 把定义
+    /// 一并删掉，避免 REPL 反复执行时这些条目只增不减。
+    anon_live: HashMap<String, Vec<Weak<RefCell<ScriptInstance>>>>,
     /// 下一个 lambda 注册 id，跨 eval 只增不减，保证旧代理不会命中新闭包。
     next_lambda_id: i64,
     /// 脚本自身对象：顶层 `this` 指向它，多次 eval 之间保持同一实例。
@@ -545,19 +660,34 @@ pub struct ThreadFrames {
 
 // ---------------------------------------------------------------- 基础工具
 
+/// double 的显示遵循 Java `Double.toString`：[1e-3, 1e7) 用小数形式，
+/// 其余用科学计数法（`1.0E20`、`1.0E-4`），小数点后至少保留一位。
 fn fmt_float(f: f64) -> String {
     if f.is_nan() {
-        "NaN".to_string()
-    } else if f.is_infinite() {
-        if f > 0.0 {
-            "Infinity".to_string()
+        return "NaN".to_string();
+    }
+    if f.is_infinite() {
+        return if f > 0.0 { "Infinity" } else { "-Infinity" }.to_string();
+    }
+    let a = f.abs();
+    if a == 0.0 {
+        return if f.is_sign_negative() { "-0.0" } else { "0.0" }.to_string();
+    }
+    if (1e-3..1e7).contains(&a) {
+        let s = format!("{f}");
+        if s.contains('.') {
+            s
         } else {
-            "-Infinity".to_string()
+            format!("{s}.0")
         }
-    } else if f.fract() == 0.0 && f.abs() < 1e16 {
-        format!("{:.1}", f)
     } else {
-        format!("{}", f)
+        // Rust 输出 `1e20`，改成 Java 的 `1.0E20`（尾数至少两位有效数字）。
+        let mut s = format!("{f:e}");
+        if !s.contains('.') {
+            s = format!("{f:.1e}");
+        }
+        let (mant, exp) = s.split_once('e').unwrap_or((s.as_str(), "0"));
+        format!("{mant}E{exp}")
     }
 }
 
@@ -911,15 +1041,194 @@ mod package_tests {
     }
 }
 
-/// 把 Java 的 16 位 char 转成可显示的文本。
+/// 脚本字符串内部表示里的保留区：第 15 平面专用区开头的 0x801 个码位。
 ///
-/// 孤立代理项在 Rust 字符串里无法表示，用 `\uXXXX` 转义输出：既不丢值，
-/// 也不会像以前那样被静默写成 U+0000。
-fn char_text(c: u16) -> String {
-    match char::from_u32(c as u32) {
-        Some(ch) => ch.to_string(),
-        None => format!("\\u{c:04X}"),
+/// 脚本字符串是 Rust 的 `str`（UTF-8），存不下单个 UTF-16 代理项码元；Java 的 `String`
+/// 允许有（`"\uD800"`、`"😀".substring(0, 1)`）。约定：
+/// - 孤立的代理项码元 S（0xD800..0xE000）存成码点 `SURR_BASE + (S - 0xD800)`；
+/// - 字符串里真实的保留区码点 X 存成 `SURR_ESC` 后跟 X（`SURR_ESC` 自己也一样）；
+/// - 代理对在进入内部表示时合并成一个码点。
+///
+/// 所有按码元计算的地方（`length` / `charAt` / 下标 / 比较 / 哈希）必须经 [`str_units`]；
+/// 与 Java 交换字符串必须经 [`crate::java::get_string`] / [`crate::java::new_string`]。
+pub(crate) const SURR_BASE: u32 = 0xF_0000;
+pub(crate) const SURR_ESC: u32 = SURR_BASE + 0x800;
+
+#[inline]
+pub(crate) fn in_reserved(cp: u32) -> bool {
+    (SURR_BASE..=SURR_ESC).contains(&cp)
+}
+
+/// 码点 → 内部表示。
+pub(crate) fn push_code_point(out: &mut String, cp: u32) {
+    if in_reserved(cp) {
+        out.push(char::from_u32(SURR_ESC).unwrap());
     }
+    match char::from_u32(cp) {
+        Some(c) => out.push(c),
+        None => out.push('\u{FFFD}'),
+    }
+}
+
+/// 单个 UTF-16 码元 → 内部表示，代理项存成标记码点（不配对，配对见 [`encode_units`]）。
+pub(crate) fn push_unit(out: &mut String, unit: u16) {
+    if (0xD800..0xE000).contains(&unit) {
+        // 标记码点本身就在保留区里，不能再加转义前缀。
+        out.push(char::from_u32(SURR_BASE + (unit as u32 - 0xD800)).unwrap());
+        return;
+    }
+    push_code_point(out, unit as u32);
+}
+
+/// UTF-16 码元序列 → 内部表示，代理对合并成码点。
+pub(crate) fn encode_units(units: &[u16]) -> String {
+    let mut out = String::with_capacity(units.len());
+    let mut i = 0;
+    while i < units.len() {
+        let hi = units[i];
+        if (0xD800..0xDC00).contains(&hi) {
+            if let Some(&lo) = units.get(i + 1) {
+                if (0xDC00..0xE000).contains(&lo) {
+                    let cp = 0x10000 + (((hi - 0xD800) as u32) << 10) | (lo - 0xDC00) as u32;
+                    push_code_point(&mut out, cp);
+                    i += 2;
+                    continue;
+                }
+            }
+        }
+        push_unit(&mut out, hi);
+        i += 1;
+    }
+    out
+}
+
+/// UTF-16 码元个数（Java `String.length()`）。ASCII 直接取字节数，不分配。
+pub(crate) fn str_len(s: &str) -> usize {
+    if s.is_ascii() {
+        return s.len();
+    }
+    let mut n = 0usize;
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        let cp = str_next_unit_cp(&mut it, c);
+        n += if cp <= 0xFFFF { 1 } else { 2 };
+    }
+    n
+}
+
+/// 内部表示里下一个逻辑单元的码点：标记码点还原成它代表的码元 / 代理对起点。
+fn str_next_unit_cp<I: Iterator<Item = char>>(it: &mut std::iter::Peekable<I>, c: char) -> u32 {
+    let mut cp = c as u32;
+    if in_reserved(cp) {
+        if cp == SURR_ESC && it.peek().copied().is_some_and(|n| in_reserved(n as u32)) {
+            cp = it.next().unwrap() as u32;
+        } else {
+            cp = 0xD800 + (cp - SURR_BASE);
+        }
+    }
+    cp
+}
+
+/// 第 `i` 个 UTF-16 码元（0 起），越界返回 `None`。ASCII 直接按字节取，不分配。
+pub(crate) fn str_unit_at(s: &str, i: usize) -> Option<u16> {
+    if s.is_ascii() {
+        return s.as_bytes().get(i).map(|&b| b as u16);
+    }
+    let mut k = 0usize;
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        let cp = str_next_unit_cp(&mut it, c);
+        if cp <= 0xFFFF {
+            if k == i {
+                return Some(cp as u16);
+            }
+            k += 1;
+        } else {
+            let cp = cp - 0x10000;
+            if k == i {
+                return Some((0xD800 + (cp >> 10)) as u16);
+            }
+            if k + 1 == i {
+                return Some((0xDC00 + (cp & 0x3FF)) as u16);
+            }
+            k += 2;
+        }
+    }
+    None
+}
+
+/// 内部表示 → UTF-16 码元。
+pub(crate) fn str_units(s: &str) -> Vec<u16> {
+    let mut out: Vec<u16> = Vec::with_capacity(s.len());
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        let mut cp = c as u32;
+        if in_reserved(cp) {
+            if cp == SURR_ESC && it.peek().copied().is_some_and(|n| in_reserved(n as u32)) {
+                cp = it.next().unwrap() as u32;
+            } else {
+                cp = 0xD800 + (cp - SURR_BASE);
+            }
+        }
+        if cp <= 0xFFFF {
+            out.push(cp as u16);
+        } else {
+            let v = cp - 0x10000;
+            out.push((0xD800 | (v >> 10)) as u16);
+            out.push((0xDC00 | (v & 0x3FF)) as u16);
+        }
+    }
+    out
+}
+
+/// 拼接两段内部表示。左半截以高代理项标记结尾、右半截以低代理项标记开头时合并成一个
+/// 码点：Java 里 `"😀".substring(0, 1) + "😀".substring(1)` 得回原字符串。
+pub(crate) fn concat_str(a: &str, b: &str) -> String {
+    let hi = a.chars().next_back().map(|c| c as u32);
+    let lo = b.chars().next().map(|c| c as u32);
+    if let Some((h, l)) = hi.zip(lo) {
+        let mid = SURR_BASE + 0x400;
+        if (SURR_BASE..mid).contains(&h) && (mid..SURR_ESC).contains(&l) {
+            let cp = 0x10000 + (((h - SURR_BASE) as u32) << 10) | (l - mid);
+            // 标记码点在第 15 平面，UTF-8 编码固定 4 字节。
+            let mut out = String::with_capacity(a.len() + b.len());
+            out.push_str(&a[..a.len() - 4]);
+            push_code_point(&mut out, cp);
+            out.push_str(&b[4..]);
+            return out;
+        }
+    }
+    format!("{a}{b}")
+}
+
+/// 给宿主看的文本：标记码点在显示层没有对应字形，还原成替换字符，转义前缀去掉。
+pub(crate) fn display_text(s: &str) -> String {
+    if !s.chars().any(|c| in_reserved(c as u32)) {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        let cp = c as u32;
+        if !in_reserved(cp) {
+            out.push(c);
+        } else if cp == SURR_ESC && it.peek().copied().is_some_and(|n| in_reserved(n as u32)) {
+            out.push(it.next().unwrap());
+        } else {
+            out.push('\u{FFFD}');
+        }
+    }
+    out
+}
+
+/// 把 Java 的 16 位 char 转成文本（内部表示）。
+///
+/// 孤立代理项存成标记码点：`"" + c` 的长度仍是 1，与 Java 一致；
+/// 显示时由 [`display_text`] 换成替换字符。
+fn char_text(c: u16) -> String {
+    let mut out = String::new();
+    push_unit(&mut out, c);
+    out
 }
 
 /// display 的递归深度上限：自引用数组（`a[0] = a; print(a)`）会无限递归，
@@ -927,6 +1236,44 @@ fn char_text(c: u16) -> String {
 /// Java 自身的 `AbstractCollection.toString` 遇环会输出 `(this ...)`，
 /// 这里超限输出 `[...]`，语义等价。
 const MAX_DISPLAY_DEPTH: usize = 16;
+
+/// 一趟统计帧内绑定：每个代理 id 在帧里出现几次（`proxy_held_outside` 要扣掉这些引用），
+/// 以及每个裸闭包（按 `Rc` 地址）在帧里出现几次。
+fn count_frame_bindings(s: &Scope) -> (HashMap<usize, usize>, HashMap<usize, usize>) {
+    let mut in_frame = HashMap::new();
+    let mut bare = HashMap::new();
+    for (_, v) in s.entries() {
+        match v {
+            Value::Obj(g) => {
+                if let Some(id) = g.proxy_id() {
+                    *in_frame.entry(id).or_default() += 1;
+                }
+            }
+            Value::Lambda(x) => *bare.entry(Rc::as_ptr(x) as usize).or_default() += 1,
+            _ => {}
+        }
+    }
+    (in_frame, bare)
+}
+
+/// `ids` 里哪些代理对象被帧外的变量持有。
+fn escaped_proxies(
+    s: &Scope,
+    ids: &HashSet<usize>,
+    in_frame: &HashMap<usize, usize>,
+) -> HashSet<usize> {
+    let mut out = HashSet::new();
+    for (_, v) in s.entries() {
+        if let Value::Obj(g) = v {
+            if let Some(id) = g.proxy_id() {
+                if ids.contains(&id) && g.proxy_held_outside(in_frame.get(&id).copied().unwrap_or(0)) {
+                    out.insert(id);
+                }
+            }
+        }
+    }
+    out
+}
 
 fn display(env: &mut JNIEnv, v: &Value) -> String {
     display_at(env, v, 0)
@@ -1010,7 +1357,7 @@ fn eq_values(env: &mut JNIEnv, l: &Value, r: &Value) -> bool {
 /// Java 风格的字符串哈希，用于 record 的 hashCode。
 fn string_hash(s: &str) -> i64 {
     let mut h: i32 = 0;
-    for unit in s.encode_utf16() {
+    for unit in str_units(s) {
         h = h.wrapping_mul(31).wrapping_add(unit as i32);
     }
     h as i64
@@ -1419,9 +1766,11 @@ pub fn clear_current_session_ptr() {
 }
 
 impl Session {
-    pub fn new(host: GlobalRef) -> Session {
+    pub fn new(host: GlobalRef, key: i64) -> Session {
         Session {
             host,
+            key,
+            probe_hooks: false,
             scopes: vec![new_scope()],
             funcs: HashMap::new(),
             host_funcs: HashMap::new(),
@@ -1440,6 +1789,7 @@ impl Session {
             depth: 0,
             lambdas: HashMap::new(),
             pinned_lambdas: HashSet::new(),
+            anon_live: HashMap::new(),
             next_lambda_id: 0,
             script_this: Rc::new(RefCell::new(ScriptInstance {
                 class: SCRIPT_THIS.to_string(),
@@ -1458,6 +1808,11 @@ impl Session {
             global_floor: 0,
             active_entries: std::sync::atomic::AtomicUsize::new(0),
         }
+    }
+
+    /// 会话在 Java 侧的唯一键（见 [`Session::key`]）。
+    pub fn key(&self) -> i64 {
+        self.key
     }
 
     /// 一个 JNI 入口开始访问该会话。
@@ -1574,7 +1929,16 @@ impl Session {
     /// `depth`、`scopes`、`scope_floors`、`run_depth`、`loading` 都会残留：`depth` 每次
     /// 泄漏会让若干次后误报 call depth exceeded，`loading` 残留会让类加载误报循环依赖。
     /// 顶层作用域（全局变量）保留；其他线程挂起期间摘走的帧不在这里，不受影响。
-    pub fn reset_after_panic(&mut self) {
+    ///
+    /// panic 可能发生在任何两条语句之间，线程 / 会话上留着几样「进行中」的状态，
+    /// 它们不随作用域一起复位，必须在这里逐个收尾：
+    /// - 攒着的标准输出：不冲掉的话 panic 前的 print 全部丢失；
+    /// - `LAST_THROWABLE`：上一次 Java 调用失败留下的异常实体会被下一个 catch 错绑；
+    /// - `PROXY_HOOK_ACTIVE`：钩子链中途 panic 后一直是 true，之后的代理释放全被塞进队列不再处理。
+    pub fn reset_after_panic(&mut self, env: &mut JNIEnv) {
+        self.flush_out(env);
+        java::clear_throwable();
+        PROXY_HOOK_ACTIVE.with(|c| c.set(false));
         if self.scopes.is_empty() {
             self.scopes.push(new_scope());
         }
@@ -1663,6 +2027,11 @@ impl Session {
         path: Option<PathBuf>,
         root: Option<PathBuf>,
     ) -> Result<(), String> {
+        // 深度上限检查必须在保存状态之前：超限走的也是提前返回，
+        // 放在后面会把下面 take 走的 package / loaded / loading 丢掉。
+        if self.run_depth >= MAX_SOURCE_DEPTH {
+            return Err("java.lang.StackOverflowError: nested eval/source depth exceeded".to_string());
+        }
         // 脚本内 this.eval(...) 会重入到这里。内层只借用会话，package / loaded 等
         // 「当前脚本」状态必须隔离并在退出时还原，否则外层脚本在 eval 之后
         // package 变成 None、已加载的类被清空，按需加载同包类会找不到。
@@ -1679,13 +2048,18 @@ impl Session {
         // 脚本内嵌套 eval / source 每层都要走解析、类型检查和执行，原生栈开销远大于
         // 普通函数调用，MAX_DEPTH 拦不住（真机 500 层以内就溢出）。超过这个层数直接
         // 报错，避免原生栈溢出后 SIGSEGV（catch_unwind 拦不住）。
-        // 检查放在保存状态之前，提前返回不会漏还原。
-        if self.run_depth >= MAX_SOURCE_DEPTH {
-            return Err("java.lang.StackOverflowError: nested eval/source depth exceeded".to_string());
-        }
+        //
+        // 深度与 global_floor 都按「进入前的值」还原，不做加减：
+        // 回调线程 panic 时 reset_after_panic 会把会话上的计数清零，正在挂起的
+        // 线程恢复后若再做减法就会下溢，之后每一次 eval 都误报超限。
+        // global_floor 由 run_file_inner 按本次 eval 的栈深覆盖，不还原的话
+        // 外层后续的函数调用就能沿作用域链读到调用方的局部变量。
+        let saved_depth = self.run_depth;
+        let saved_floor = self.global_floor;
         self.run_depth += 1;
         let r = self.run_file_inner(env, src, path, root);
-        self.run_depth -= 1;
+        self.run_depth = saved_depth;
+        self.global_floor = saved_floor;
         if let Some((package, source_path, loaded, loading)) = saved {
             self.package = package;
             self.source_path = source_path;
@@ -3507,6 +3881,10 @@ impl Session {
         }
         let saved_tail = self.scopes.split_off(1);
         self.scopes.extend(c.captured.iter().skip(1).cloned());
+        // 捕获帧固定从 `scopes[1]` 起，变量查找的下界也必须跟着改成 1：
+        // 否则沿用的仍是调用方函数帧的下标，嵌套两层以上调用时捕获帧被整段跳过，
+        // 闭包里读到的是 Undefined variable。
+        let saved_floors = std::mem::replace(&mut self.scope_floors, vec![1]);
         let saved_this = std::mem::replace(
             &mut self.this_stack,
             match &c.this_obj {
@@ -3530,8 +3908,13 @@ impl Session {
                 Err(e) => Err(e),
             },
         };
-        self.pop_scopes_to(1, Some(&mut *env));
+        // 只对本次调用的形参帧做弹出处理。捕获帧仍由闭包持有，并不是真的销毁，
+        // 直接从栈上摘掉即可；逐帧重跑一遍弹出检查只是重复劳动
+        // （代理交给 Java 时就已标记，不存在「帧弹出后才需要弱化」的情况）。
+        self.pop_scope_inner(Some(&mut *env));
+        self.scopes.truncate(1);
         self.scopes.extend(saved_tail);
+        self.scope_floors = saved_floors;
         self.this_stack = saved_this;
         self.class_stack = saved_class;
         self.leave();
@@ -3570,8 +3953,12 @@ impl Session {
         }
         // 捕获这一帧的闭包如果在帧结束后还活着（代理已交给 Java，或代理 / 裸闭包被帧外的
         // 变量持有），它的回调还要读这一帧，这时整帧都不能清。
+        // 下面几步都要按代理 id 查「帧内出现次数」「是否被帧外持有」，原先每个 id 都重扫一遍
+        // 全部绑定；这里改成先一趟统计，再按 id 直接查。
         let survives = {
             let s = frame.borrow();
+            let (in_frame, bare) = count_frame_bindings(&s);
+            let escaped = escaped_proxies(&s, &distinct, &in_frame);
             distinct.iter().any(|id| {
                 if self.pinned_lambdas.contains(id) {
                     return true;
@@ -3579,25 +3966,11 @@ impl Session {
                 let Some(c) = self.lambdas.get(id) else {
                     return true;
                 };
-                let in_frame = s
-                    .entries()
-                    .filter(|(_, v)| matches!(v, Value::Obj(g) if g.proxy_id() == Some(*id)))
-                    .count();
-                let held_outside = s
-                    .entries()
-                    .filter_map(|(_, v)| match v {
-                        Value::Obj(g) if g.proxy_id() == Some(*id) => Some(g),
-                        _ => None,
-                    })
-                    .any(|g| g.proxy_held_outside(in_frame));
-                if held_outside {
+                if escaped.contains(id) {
                     return true;
                 }
-                let bare = s
-                    .entries()
-                    .filter(|(_, v)| matches!(v, Value::Lambda(x) if Rc::ptr_eq(x, c)))
-                    .count();
-                Rc::strong_count(c) > 1 + bare
+                let key = Rc::as_ptr(c) as usize;
+                Rc::strong_count(c) > 1 + bare.get(&key).copied().unwrap_or(0)
             })
         };
         if survives {
@@ -3606,15 +3979,13 @@ impl Session {
             // 被帧外变量持有的代理不弱化，避免脚本变量读到的代理对象被换成重建的新对象。
             let weak: Vec<crate::java::ObjRef> = {
                 let s = frame.borrow();
+                let (in_frame, _) = count_frame_bindings(&s);
+                let escaped = escaped_proxies(&s, &distinct, &in_frame);
                 s.entries()
                     .filter_map(|(_, v)| match v {
                         Value::Obj(g) => {
                             let id = g.proxy_id()?;
-                            let in_frame = s
-                                .entries()
-                                .filter(|(_, x)| matches!(x, Value::Obj(x) if x.proxy_id() == Some(id)))
-                                .count();
-                            (self.pinned_lambdas.contains(&id) && !g.proxy_held_outside(in_frame))
+                            (self.pinned_lambdas.contains(&id) && !escaped.contains(&id))
                                 .then(|| g.clone())
                         }
                         _ => None,
@@ -3745,7 +4116,7 @@ impl Session {
             let c = Rc::new(Closure {
                 id,
                 params: m.params.clone(),
-                body: Rc::new(LambdaBody::Block(m.body.clone())),
+                body: Rc::new(self.clone_method_body(&m.body)),
                 captured: self
                     .scopes
                     .iter()
@@ -3763,6 +4134,15 @@ impl Session {
         java::set_subclass_methods(token, table);
         // `instance_init` 回放（字段初始化块与源码顺序交织）属于 P1，P0 暂不执行。
         Ok(Value::ScriptObj(inst))
+    }
+
+    /// 把方法体拷贝成闭包体，行号表条目对应到拷贝后的新地址。
+    fn clone_method_body(&mut self, body: &[Stmt]) -> LambdaBody {
+        let owned = body.to_vec();
+        let mut entries = Vec::new();
+        remap_cloned_lines(body, &owned, &self.block_lines, &mut entries);
+        self.block_lines.extend(entries);
+        LambdaBody::Block(owned)
     }
 
     /// 供 JNI 回调：按注册 id 调用脚本 lambda。
@@ -4149,14 +4529,34 @@ impl Session {
     pub fn collect_weak_lambdas(&mut self, env: &mut JNIEnv) {
         let pairs = java::handle_collect_weak(env, java::current_session());
         for (id, _slot) in pairs {
-            self.pinned_lambdas.remove(&id);
             let releasable = self
                 .lambdas
                 .get(&id)
                 .is_some_and(|c| self.proxy_frame_only_held_by(id, c));
             if releasable {
                 drop(self.lambdas.remove(&id));
+                // 闭包出表了，pin 标记才一并去掉。闭包还留在表里时必须保持 pin：
+                // 同一个闭包可能还有另一个没被回收的代理，去掉 pin 后它会被提前出表，
+            // Java 再回调就是 `lambda is no longer valid`。
+                self.pinned_lambdas.remove(&id);
             }
+        }
+    }
+
+    /// 删掉实例已全部销毁的匿名接口类定义（见 `anon_live`）。每次 eval 结束时调用。
+    pub fn prune_anon_classes(&mut self) {
+        let mut dead = Vec::new();
+        self.anon_live.retain(|key, live| {
+            live.retain(|w| w.strong_count() > 0);
+            if live.is_empty() {
+                dead.push(key.clone());
+                false
+            } else {
+                true
+            }
+        });
+        for key in dead {
+            self.classes.remove(&key);
         }
     }
 
@@ -4223,7 +4623,7 @@ impl Session {
     /// `bsh.This#eval`：在当前会话里执行代码，共享顶层变量与函数。
     fn eval_source(&mut self, env: &mut JNIEnv, vals: &[Value]) -> Result<Value, String> {
         let src = match vals.first() {
-            Some(v) => self.stringify(env, v),
+            Some(v) => self.stringify(env, v).into_owned(),
             None => return Err("eval() requires one argument".to_string()),
         };
         self.run(env, &src)?;
@@ -4446,7 +4846,7 @@ impl Session {
                 let v = self.eval(env, e)?;
                 // 保留异常对象，让 catch 绑定真实 Throwable。
                 java::keep_throwable(env, &v);
-                Err(self.stringify(env, &v))
+                Err(self.stringify(env, &v).into_owned())
             }
             Stmt::Assert { cond, message } => {
                 let ok = self.eval(env, cond)?.truthy();
@@ -4638,6 +5038,11 @@ impl Session {
         label: Option<&str>,
     ) -> Rt {
         loop {
+            // 循环体是单条语句时不经过 exec_list 的检查点，每轮必须自己看一眼：
+            // 会话在阻塞调用期间被销毁后，帧已被丢弃，不能再在空帧上继续跑。
+            if self.is_closed() {
+                return Err("interpreter session closed".to_string());
+            }
             if !self.eval(env, cond)?.truthy() {
                 break;
             }
@@ -4659,6 +5064,9 @@ impl Session {
         label: Option<&str>,
     ) -> Rt {
         loop {
+            if self.is_closed() {
+                return Err("interpreter session closed".to_string());
+            }
             match classify(self.exec_stmt(env, body)?, label) {
                 LoopAction::Next => {}
                 LoopAction::Break => return Ok(Flow::Normal),
@@ -4677,7 +5085,7 @@ impl Session {
         env: &mut JNIEnv,
         init: &Option<Box<Stmt>>,
         cond: &Option<Expr>,
-        update: &Option<Expr>,
+        update: &[Expr],
         body: &Stmt,
         label: Option<&str>,
     ) -> Rt {
@@ -4687,19 +5095,49 @@ impl Session {
                 other => return Ok(other),
             }
         }
+        // Java 的经典 for 每一轮都是新的变量作用域：循环体里创建的闭包捕获的是当轮的值。
+        // 初始化声明（`for (int i = 0; ...)`）的变量每轮复制一份到新作用域里，
+        // 更新表达式仍作用于外层那份，再被下一轮复制。
+        let per_iter: Vec<(String, TypeRef)> = match init {
+            Some(s) => match &**s {
+                Stmt::Decl(items) => items
+                    .iter()
+                    .map(|i| (i.name.to_string(), i.ty.clone()))
+                    .collect(),
+                _ => Vec::new(),
+            },
+            None => Vec::new(),
+        };
         loop {
+            if self.is_closed() {
+                return Err("interpreter session closed".to_string());
+            }
             if let Some(c) = cond {
                 if !self.eval(env, c)?.truthy() {
                     break;
                 }
             }
-            match classify(self.exec_stmt(env, body)?, label) {
+            let flow = {
+                if !per_iter.is_empty() {
+                    self.scopes.push(new_scope());
+                    for (name, ty) in &per_iter {
+                        let v = self.lookup_opt(name).unwrap_or(Value::Null);
+                        self.declare_last_typed(env, name, ty, v)?;
+                    }
+                }
+                let r = self.exec_stmt(env, body);
+                if !per_iter.is_empty() {
+                    self.pop_scope(env);
+                }
+                r?
+            };
+            match classify(flow, label) {
                 LoopAction::Next => {}
                 LoopAction::Break => return Ok(Flow::Normal),
                 LoopAction::Return(v) => return Ok(Flow::Return(v)),
                 LoopAction::Propagate(f) => return Ok(f),
             }
-            if let Some(u) = update {
+            for u in update {
                 self.eval(env, u)?;
             }
         }
@@ -5512,10 +5950,14 @@ impl Session {
                             // 匿名类字段用脚本实例承载：回调被多次调用时共享同一份字段
                             // （如播放按钮匿名类里的 `private MediaPlayer mp`）。
                             let inst = Rc::new(RefCell::new(ScriptInstance {
-                                class: anon_key,
+                                class: anon_key.clone(),
                                 fields: HashMap::new(),
                                 java_handle: None,
                             }));
+                            self.anon_live
+                                .entry(anon_key.clone())
+                                .or_default()
+                                .push(Rc::downgrade(&inst));
                             {
                                 let outer = match self.this_stack.last() {
                                     Some(Value::ScriptObj(o))
@@ -5565,7 +6007,7 @@ impl Session {
                             let c = Rc::new(Closure {
                                 id,
                                 params: m.params.clone(),
-                                body: Rc::new(LambdaBody::Block(m.body.clone())),
+                                body: Rc::new(self.clone_method_body(&m.body)),
                                 captured: self
                     .scopes
                     .iter()
@@ -6034,7 +6476,7 @@ impl Session {
         match &base_v {
             Value::Str(s) => {
                 if name == "length" {
-                    Ok(Value::Int(s.encode_utf16().count() as i64))
+                    Ok(Value::Int(str_len(s) as i64))
                 } else {
                     Err(format!("No such field: {name} for class: String"))
                 }
@@ -6338,6 +6780,13 @@ impl Session {
             // 脚本里直接调用 print 时同样换行（不必自己加 `\n`）；
             // Java 的 `System.out.print` 仍保持不换行的原语义。
             "print" => return self.output(env, args, true, false),
+            // 自检专用：宿主是 debug 包的 ScriptProbe 时才启用（见 Session::probe_hooks），
+            // 主动触发一次 Rust panic，验证 panic 之后的复位。
+            "__rbsh_panic" if self.probe_hooks => panic!("panic requested by script (debug probe)"),
+            // 自检用：当前线程上还没归还的句柄槽数（见 java::enter_native 的说明）。
+            "__rbsh_pending" if self.probe_hooks => {
+                return Ok(Value::Int(java::pending_release_count() as i64))
+            }
             "println" => return self.output(env, args, true, false),
             "eval" => {
                 let vals = self.eval_args(env, args)?;
@@ -7248,8 +7697,37 @@ impl Session {
                 Some(Value::Lambda(other)) => Rc::ptr_eq(c, other),
                 _ => false,
             })),
-            _ => Err(method_not_found(env, LAMBDA_MARKER_CLASS, name, vals)),
+            // 没有声明类型的 lambda（如 `list.get(0).getAsInt()`）：按方法名和参数个数
+            // 找一个 SAM 对得上的接口，包成代理后再调用。
+            _ => {
+                let arity = c.params.len();
+                // 脚本接口在 Java 侧没有实体，建不了代理，直接执行闭包。
+                if self.script_iface_for_member(name, arity).is_some() {
+                    return self.call_value(env, &Value::Lambda(c.clone()), vals);
+                }
+                match java::sam_interface_for(env, name, arity) {
+                    Some(full) => {
+                        let proxy = self
+                            .proxy_for(env, &Value::Lambda(c.clone()), &full)
+                            .ok_or_else(|| format!("cannot adapt lambda to {full}"))?;
+                        java::invoke(env, &proxy, name, vals)
+                    }
+                    None => Err(method_not_found(env, LAMBDA_MARKER_CLASS, name, vals)),
+                }
+            }
         }
+    }
+
+    /// 脚本里定义的接口中，SAM 方法名和参数个数都匹配的那个。
+    fn script_iface_for_member(&self, name: &str, arity: usize) -> Option<String> {
+        self.classes
+            .iter()
+            .filter(|(_, info)| info.def.kind == ClassKind::Interface)
+            .find(|(key, _)| {
+                self.script_iface_sam(key, Some(arity))
+                    .is_some_and(|m| m.name == name)
+            })
+            .map(|(key, _)| key.clone())
     }
 
     /// 方法引用同理（bsh 里也是一个对象，不是可调用成员）。
@@ -7275,13 +7753,15 @@ impl Session {
         }
     }
 
-    fn stringify(&mut self, env: &mut JNIEnv, v: &Value) -> String {
+    /// 值转文本。字符串本身直接借用，不拷贝（拼接、print 的参数多为字符串）。
+    fn stringify<'v>(&mut self, env: &mut JNIEnv, v: &'v Value) -> Cow<'v, str> {
         match v {
+            Value::Str(s) => Cow::Borrowed(s),
             Value::ScriptObj(rc) => {
                 let rc = rc.clone();
-                self.instance_string(env, &rc)
+                Cow::Owned(self.instance_string(env, &rc))
             }
-            other => display(env, other),
+            other => Cow::Owned(display(env, other)),
         }
     }
 
@@ -7309,10 +7789,15 @@ impl Session {
         name: &str,
         val: &Value,
     ) -> Result<Option<Value>, String> {
-        if !self.scopes[idx].borrow().contains(name) {
-            return Ok(None);
-        }
-        let ty = self.scopes[idx].borrow().declared_type(name).cloned();
+        // 收口（coerce_decl_java）可能重入解释器访问作用域，所以这里不能一直持有借用；
+        // 存在性与类型合并成一次借用，写入再借用一次。
+        let ty = {
+            let scope = self.scopes[idx].borrow();
+            if !scope.contains(name) {
+                return Ok(None);
+            }
+            scope.declared_type(name).cloned()
+        };
         let v = match ty {
             Some(t) => self.coerce_decl_java(env, &t, val.clone())?,
             None => val.clone(),
@@ -7344,15 +7829,14 @@ impl Session {
             // 负索引与越界同样报错，对齐 Java（旧实现把负索引夹成 0，静默返回首字符）。
             Value::Str(s) => {
                 // Java 字符串按 UTF-16 索引，emoji 占两个位置，不能按码点数。
-                let units: Vec<u16> = s.encode_utf16().collect();
-                let len = units.len();
+                let len = str_len(s);
                 if n < 0 || n as usize >= len {
                     return Err(format!(
                         "java.lang.StringIndexOutOfBoundsException: Index {} out of bounds for length {}",
                         n, len
                     ));
                 }
-                Ok(Value::Char(units[n as usize]))
+                Ok(Value::Char(str_unit_at(s, n as usize).unwrap()))
             }
             Value::Obj(_) if java::is_java_array(env, base) => java::java_array_get(env, base, n),
             Value::Obj(_) => java::invoke(env, base, "get", &[i.clone()]),
@@ -7623,9 +8107,18 @@ impl Session {
     ) -> Result<Value, String> {
         match op {
             BinOp::Add if matches!(l, Value::Str(_)) || matches!(r, Value::Str(_)) => {
+                // `s + ""` / `"" + s`：直接复用非空一侧的字符串，不拷贝。
+                if let (Value::Str(a), Value::Str(b)) = (l, r) {
+                    if b.is_empty() {
+                        return Ok(Value::Str(a.clone()));
+                    }
+                    if a.is_empty() {
+                        return Ok(Value::Str(b.clone()));
+                    }
+                }
                 let a = self.stringify(env, l);
                 let b = self.stringify(env, r);
-                Ok(Value::Str(format!("{a}{b}").into()))
+                Ok(Value::Str(concat_str(&a, &b).into()))
             }
             BinOp::Eq => Ok(Value::Bool(eq_values(&mut *env, l, r))),
             BinOp::Ne => Ok(Value::Bool(!eq_values(&mut *env, l, r))),
@@ -7633,7 +8126,10 @@ impl Session {
             BinOp::Or => Ok(Value::Bool(l.truthy() || r.truthy())),
             BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge => {
                 if let (Value::Str(a), Value::Str(b)) = (l, r) {
-                    let ord = a.cmp(b);
+                    // Java 的 String 关系运算按 UTF-16 码元逐个比较。Rust 的 `str` 比较
+                    // 按码点（即 UTF-8 字节序），增补平面字符与 U+E000..U+FFFF 之间
+                    // 先后相反，所以转成码元序列再比较。
+                    let ord = str_units(a).cmp(&str_units(b));
                     let ok = match op {
                         BinOp::Lt => ord.is_lt(),
                         BinOp::Gt => ord.is_gt(),
@@ -7976,7 +8472,7 @@ impl Session {
     ) -> Result<Value, String> {
         match name {
             // 字符串的长度、下标、子串一律按 UTF-16 码元计算（与 Java 一致）。
-            "length" => Ok(Value::Int(s.encode_utf16().count() as i64)),
+            "length" => Ok(Value::Int(str_len(s) as i64)),
             "isEmpty" => Ok(Value::Bool(s.is_empty())),
             "toString" => Ok(Value::Str(s.to_string().into())),
             "toUpperCase" => Ok(Value::Str(s.to_uppercase().into())),
@@ -7986,21 +8482,20 @@ impl Session {
             "trim" => Ok(Value::Str(s.trim_matches(|c: char| c <= '\u{20}').to_string().into())),
             "strip" => Ok(Value::Str(s.trim().to_string().into())),
             "charAt" => {
-                let units: Vec<u16> = s.encode_utf16().collect();
                 let i = arg_i64(vals, 0, "String.charAt")?;
-                if i < 0 || i as usize >= units.len() {
-                    return Err(format!(
+                match str_unit_at(s, i.max(0) as usize) {
+                    Some(u) if i >= 0 => Ok(Value::Char(u)),
+                    _ => Err(format!(
                         "java.lang.StringIndexOutOfBoundsException: String index out of range: {i}"
-                    ));
+                    )),
                 }
-                Ok(Value::Char(units[i as usize]))
             }
             "toCharArray" => {
-                let chars: Vec<Value> = s.encode_utf16().map(Value::Char).collect();
+                let chars: Vec<Value> = str_units(s).into_iter().map(Value::Char).collect();
                 Ok(Value::Array(ArrayVal::typed(chars, "char")))
             }
             "substring" => {
-                let units: Vec<u16> = s.encode_utf16().collect();
+                let units = str_units(s);
                 let len = units.len() as i64;
                 let start = arg_i64(vals, 0, "String.substring")?;
                 let end = if vals.len() > 1 {
@@ -8015,11 +8510,10 @@ impl Session {
                         "java.lang.StringIndexOutOfBoundsException: begin {start}, end {end}, length {len}"
                     ));
                 }
-                // 截断位置落在代理对中间时，Rust 字符串存不下孤立代理项，
-                // 用替换字符占位（与 Java 把这段字符串转成 UTF-8 的结果一致）。
-                Ok(Value::Str(String::from_utf16_lossy(
-                    &units[start as usize..end as usize],
-                ).into()))
+                // 截断位置落在代理对中间时得到孤立的半个代理项，按内部表示存成标记码点。
+                Ok(Value::Str(
+                    encode_units(&units[start as usize..end as usize]).into(),
+                ))
             }
             "indexOf" => {
                 let needle = arg_str(env, vals, 0, "String.indexOf")?;
@@ -8028,11 +8522,11 @@ impl Session {
                 } else {
                     0
                 };
-                let units: Vec<u16> = s.encode_utf16().collect();
+                let units = str_units(s);
                 // 与 Java 一致：fromIndex 为负按 0 处理；超过长度时只有空串能命中，
                 // 此时返回 length，其余返回 -1。这里 clamp 是有意为之，Java 也不抛异常。
                 let from = from.clamp(0, units.len() as i64) as usize;
-                let needle_units: Vec<u16> = needle.encode_utf16().collect();
+                let needle_units = str_units(&needle);
                 let hay = &units[from..];
                 let hit = if needle_units.is_empty() {
                     Some(0)
@@ -8046,7 +8540,7 @@ impl Session {
             }
             "lastIndexOf" => {
                 let needle = arg_str(env, vals, 0, "String.lastIndexOf")?;
-                let units: Vec<u16> = s.encode_utf16().collect();
+                let units = str_units(s);
                 let from = if vals.len() > 1 {
                     arg_i64(vals, 1, "String.lastIndexOf")?
                 } else {
@@ -8057,7 +8551,7 @@ impl Session {
                 if from < 0 {
                     return Ok(Value::Int(-1));
                 }
-                let needle_units: Vec<u16> = needle.encode_utf16().collect();
+                let needle_units = str_units(&needle);
                 let n = needle_units.len();
                 let mut i = units.len() as i64 - n as i64;
                 if from < i {
@@ -8105,19 +8599,17 @@ impl Session {
             "compareTo" => {
                 // `String.compareTo` 返回首个不同位置的 UTF-16 码元差，没有不同位置时返回长度差。
                 let o = arg_str(env, vals, 0, "String.compareTo")?;
-                let diff = s
-                    .encode_utf16()
-                    .zip(o.encode_utf16())
-                    .find_map(|(a, b)| if a == b { None } else { Some(a as i64 - b as i64) });
-                Ok(Value::Int(
-                    diff.unwrap_or(s.encode_utf16().count() as i64 - o.encode_utf16().count() as i64),
-                ))
+                let a = str_units(s);
+                let b = str_units(&o);
+                let diff = a
+                    .iter()
+                    .zip(b.iter())
+                    .find_map(|(x, y)| if x == y { None } else { Some(*x as i64 - *y as i64) });
+                Ok(Value::Int(diff.unwrap_or(a.len() as i64 - b.len() as i64)))
             }
-            "concat" => Ok(Value::Str(format!(
-                "{}{}",
-                s,
-                arg_str(env, vals, 0, "String.concat")?
-            ).into())),
+            "concat" => Ok(Value::Str(
+                concat_str(s, &arg_str(env, vals, 0, "String.concat")?).into(),
+            )),
             _ => java::invoke(env, &Value::Str(s.to_string().into()), name, vals),
         }
     }

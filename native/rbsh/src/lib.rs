@@ -1,7 +1,8 @@
 //! JNI 导出入口。
 //!
 //! Kotlin 侧契约（`me.lengyu.rbsh.engine.NativeBsh`）：
-//! - `nativeCreate(host: BshHost): Long`，失败返回 0
+//! - `nativeCreate(host: BshHost, key: Long): Long`，失败返回 0
+//!   `key` 是 Kotlin 侧生成的单调递增会话 id，不随会话地址复用而复用
 //! - `nativeEval(handle: Long, script: String, path: String?, root: String?): Int`，0 成功
 //!   `path` 是当前脚本文件路径，`root` 是脚本根目录；声明了 `package a.b;`
 //!   的脚本按 `<root>/a/b/Xxx.java` 布局解析与按需加载同包类型。
@@ -65,11 +66,18 @@ fn session_alive(handle: i64) -> bool {
 /// 被唤醒的线程回到原生侧时会话依然有效，脚本在下一条语句 / 调用处停止。
 struct SessionGuard {
     handle: i64,
+    /// 进入前的 Java 侧会话键（见 [`interp::Session::key`]）。
     prev: i64,
+    /// 进入前的原生句柄（裸地址），`nativeSuspend` / `nativeResume` 用它定位会话。
+    prev_raw: i64,
     /// 本入口的 JNIEnv 原始指针：释放会话时归还句柄槽位要用。
     env: *mut jni::sys::JNIEnv,
     /// 把本线程标成「正在原生代码里」，析构归还句柄槽位时才能拿到 env。
     _native: java::EnvGuard,
+    /// 让回调入口里创建的 lambda 也能登记进会话的 lambda 表。
+    /// 以前只有 `nativeEval` 设置它，回调 / `callFunction` 里创建的闭包从未入表，
+    /// Java 再回调时直接报 `lambda is no longer valid`。
+    session_ptr: interp::SessionPtrGuard,
 }
 
 impl SessionGuard {
@@ -81,13 +89,18 @@ impl SessionGuard {
         let session = unsafe { &mut *(handle as *mut Session) };
         session.entry_entered();
         let prev = java::current_session();
-        java::set_current_session(handle);
+        let prev_raw = java::current_raw();
+        java::set_current_session(session.key());
+        java::set_current_raw(handle);
         let ptr = env.get_raw();
+        let session_ptr = interp::set_current_session(session);
         Some(SessionGuard {
             handle,
             prev,
+            prev_raw,
             env: ptr,
             _native: java::enter_native(env),
+            session_ptr,
         })
     }
 
@@ -99,9 +112,11 @@ impl SessionGuard {
 impl Drop for SessionGuard {
     fn drop(&mut self) {
         java::set_current_session(self.prev);
+        java::set_current_raw(self.prev_raw);
         if self.session().entry_left() {
             // 会话马上要整棵释放，先摘掉线程登记：释放 lambda 代理触发的钩子只会空操作。
             interp::clear_current_session_ptr();
+            self.session_ptr.disarm();
             // SAFETY: 仍在本次 JNI 调用内，`env` 有效。
             if let Ok(mut env) = unsafe { JNIEnv::from_raw(self.env) } {
                 free_session(&mut env, self.handle);
@@ -113,10 +128,13 @@ impl Drop for SessionGuard {
 /// 释放会话内存，随后清掉它在 Kotlin 侧的句柄表。
 ///
 /// 会话里的对象引用随 `Session` 一起释放，归还槽位要用到 env；表在整个会话
-/// 存活期间（包括被推迟释放的那段时间）都必须留着。
+/// 存活期间（包括被推迟释放的那段时间）都必须留着。表按会话键（不是地址）清，
+/// 之后残留的旧引用再归还也查不到表，不会落到复用了同一地址的新会话上。
 fn free_session(env: &mut JNIEnv, handle: i64) {
+    let session = unsafe { &mut *(handle as *mut Session) };
+    let key = session.key();
     drop(unsafe { Box::from_raw(handle as *mut Session) });
-    java::handle_destroy(env, handle);
+    java::handle_destroy(env, key);
 }
 
 /// 销毁会话时没有线程还在执行该会话的脚本，也没有挂起帧：立即释放。
@@ -130,6 +148,19 @@ unsafe fn destroy_session(env: &mut JNIEnv, handle: i64) {
         interp::clear_current_session_ptr();
         free_session(env, handle);
     }
+}
+
+/// 回调因会话已销毁而中断：这是关闭会话的正常结果，不是脚本错误。
+/// 不回报宿主、不向 Java 抛异常——脚本线程（如 `new Thread(r).start()` 的 run）
+/// 里没有任何处理者，抛出去会作为未捕获异常直接杀掉进程。
+/// 返回 `true` 表示已按「静默结束」处理，调用方只应返回空值。
+fn swallow_if_closed(env: &mut JNIEnv, handle: i64) -> bool {
+    let session = unsafe { &*(handle as *mut Session) };
+    if !session.is_closed() {
+        return false;
+    }
+    java::clear_pending(env);
+    true
 }
 
 /// 把脚本错误抛给宿主。消息里的 `at 帧` 行经 `JavaBridge.scriptException`
@@ -214,12 +245,27 @@ pub extern "system" fn Java_me_lengyu_rbsh_engine_NativeBsh_nativeCreate(
     mut env: JNIEnv,
     _this: JObject,
     host: JObject,
+    key: jlong,
 ) -> jlong {
     let result = catch_unwind(AssertUnwindSafe(|| -> Result<jlong, String> {
         let global = env
             .new_global_ref(&host)
             .map_err(|e| format!("failed to retain the host callback: {e}"))?;
-        let session = Box::new(Session::new(global));
+        let mut session = Box::new(Session::new(global, key));
+        // 自检钩子只在宿主是 debug 包的 ScriptProbe（其匿名宿主对象类名以它开头）时启用。
+        // release 包里没有这个类，开关保持关闭。
+        if let Ok(host_class) = env.get_object_class(&host) {
+            session.probe_hooks = env
+                .call_method(&host_class, "getName", "()Ljava/lang/String;", &[])
+                .ok()
+                .and_then(|v| v.l().ok())
+                .and_then(|o| {
+                    let js = JString::from(o);
+                    env.get_string(&js).ok().map(|s| String::from(s))
+                })
+                .map(|n| n.starts_with("me.lengyu.rbsh.ScriptProbe"))
+                .unwrap_or(false);
+        }
         let handle = Box::into_raw(session) as jlong;
         live_sessions()
             .lock()
@@ -277,11 +323,12 @@ pub extern "system" fn Java_me_lengyu_rbsh_engine_NativeBsh_nativeEval(
         return RET_BAD_HANDLE;
     };
     let session = guard.session();
-    let _session_ptr = interp::set_current_session(session);
 
     let outcome = catch_unwind(AssertUnwindSafe(|| session.run_file(&mut env, &source, path, root)));
     // Java 回收掉的逃逸代理，闭包和它保住的帧在这里收尾。
     let _ = catch_unwind(AssertUnwindSafe(|| session.collect_weak_lambdas(&mut env)));
+    // 实例都已销毁的匿名接口类定义一并回收。
+    session.prune_anon_classes();
     match outcome {
         Ok(Ok(())) => {
             // 把最后一条表达式语句的值回传给宿主（对应 BshHost.onResult）。
@@ -298,8 +345,10 @@ pub extern "system" fn Java_me_lengyu_rbsh_engine_NativeBsh_nativeEval(
             java::clear_pending(&mut env);
             RET_ERROR
         }
-        Err(_) => {
-            session.reset_after_panic();
+        Err(payload) => {
+            session.reset_after_panic(&mut env);
+            let msg = format!("interpreter panicked: {}", panic_message(payload));
+            let _ = catch_unwind(AssertUnwindSafe(|| log_error(&mut env, &msg)));
             java::host_call(&mut env, session.host(), "onError", "internal interpreter error (panic)");
             java::clear_pending(&mut env);
             RET_PANIC
@@ -340,6 +389,9 @@ pub extern "system" fn Java_me_lengyu_rbsh_engine_NativeBsh_nativeLambdaCall(
     match outcome {
         Ok(Ok(raw)) => raw,
         Ok(Err(msg)) => {
+            if swallow_if_closed(&mut env, handle) {
+                return std::ptr::null_mut();
+            }
             // 回调异常同时回报宿主，否则只能在点击分发线程里静默丢失。
             let msg = interp::format_eval_error(msg);
             let session = unsafe { &*(handle as *mut Session) };
@@ -349,7 +401,7 @@ pub extern "system" fn Java_me_lengyu_rbsh_engine_NativeBsh_nativeLambdaCall(
             std::ptr::null_mut()
         }
         Err(_) => {
-            guard.session().reset_after_panic();
+            guard.session().reset_after_panic(&mut env);
             let _ = env.throw_new(
                 "java/lang/RuntimeException",
                 "internal error in lambda callback (panic)",
@@ -389,6 +441,9 @@ pub extern "system" fn Java_me_lengyu_rbsh_engine_NativeBsh_nativeScriptCall(
     match outcome {
         Ok(Ok(raw)) => raw,
         Ok(Err(msg)) => {
+            if swallow_if_closed(&mut env, handle) {
+                return std::ptr::null_mut();
+            }
             let msg = interp::format_eval_error(msg);
             let session = unsafe { &*(handle as *mut Session) };
             java::host_call(&mut env, session.host(), "onError", &msg);
@@ -397,7 +452,7 @@ pub extern "system" fn Java_me_lengyu_rbsh_engine_NativeBsh_nativeScriptCall(
             std::ptr::null_mut()
         }
         Err(_) => {
-            guard.session().reset_after_panic();
+            guard.session().reset_after_panic(&mut env);
             let _ = env.throw_new(
                 "java/lang/RuntimeException",
                 "internal error in script object callback (panic)",
@@ -444,6 +499,9 @@ pub extern "system" fn Java_me_lengyu_rbsh_engine_NativeBsh_nativeSubclassCall(
     match outcome {
         Ok(Ok(raw)) => raw,
         Ok(Err(msg)) => {
+            if swallow_if_closed(&mut env, handle) {
+                return std::ptr::null_mut();
+            }
             let msg = interp::format_eval_error(msg);
             let session = unsafe { &*(handle as *mut Session) };
             java::host_call(&mut env, session.host(), "onError", &msg);
@@ -452,7 +510,7 @@ pub extern "system" fn Java_me_lengyu_rbsh_engine_NativeBsh_nativeSubclassCall(
             std::ptr::null_mut()
         }
         Err(_) => {
-            guard.session().reset_after_panic();
+            guard.session().reset_after_panic(&mut env);
             let _ = env.throw_new(
                 "java/lang/RuntimeException",
                 "internal error in subclass callback (panic)",
@@ -631,6 +689,9 @@ pub extern "system" fn Java_me_lengyu_rbsh_engine_NativeBsh_nativeCallFunction(
     match outcome {
         Ok(Ok(raw)) => raw,
         Ok(Err(msg)) => {
+            if swallow_if_closed(&mut env, handle) {
+                return std::ptr::null_mut();
+            }
             // 与 nativeLambdaCall 一致：回调异常同时回报宿主，
             // 否则按名字调用的错误只在抛出点可见，宿主日志里什么都没有。
             let msg = interp::format_eval_error(msg);
@@ -641,7 +702,7 @@ pub extern "system" fn Java_me_lengyu_rbsh_engine_NativeBsh_nativeCallFunction(
             std::ptr::null_mut()
         }
         Err(_) => {
-            guard.session().reset_after_panic();
+            guard.session().reset_after_panic(&mut env);
             let _ = env.throw_new("java/lang/RuntimeException", "internal error in function call (panic)");
             std::ptr::null_mut()
         }
@@ -687,20 +748,23 @@ pub extern "system" fn Java_me_lengyu_rbsh_engine_NativeBsh_nativeSuspend(
     mut env: JNIEnv,
     _this: JObject,
 ) -> jboolean {
-    let handle = java::current_session();
+    let handle = java::current_raw();
     if handle == 0 {
         // 没有会话可挂起，也无需 nativeResume 配合
         return JNI_TRUE;
     }
-    if !session_alive(handle) {
-        // 会话已销毁：句柄可能已释放，不能碰；也不放行闸门，
-        // 让调用方保持原状（与摘帧失败同一约定）。
-        return JNI_FALSE;
-    }
+    // 会话已销毁时内存仍然有效：能走到这里说明本线程正处在该会话的某个入口守卫里
+    // （nativeEval / 回调入口），守卫退出之前会话内存不会被释放。此时照常摘帧、
+    // 直接丢弃并放行闸门；若因为句柄已摘牌就拒绝放行，这个线程会带着整副调用帧
+    // 回到脚本里继续循环，闸门被它永久持有，其他线程和主线程回调全部阻塞。
+    // 脚本随后会在下一条语句 / 下一轮循环处以 "interpreter session closed" 停止。
+    let alive = session_alive(handle);
     let outcome = catch_unwind(AssertUnwindSafe(|| {
         let session = unsafe { &mut *(handle as *mut Session) };
         let frames = session.suspend_frames(handle);
-        SUSPENDED.with(|s| s.borrow_mut().push(frames));
+        if alive {
+            SUSPENDED.with(|s| s.borrow_mut().push(frames));
+        }
     }));
     match outcome {
         Ok(()) => JNI_TRUE,
@@ -722,7 +786,7 @@ pub extern "system" fn Java_me_lengyu_rbsh_engine_NativeBsh_nativeResume(
     mut env: JNIEnv,
     _this: JObject,
 ) {
-    let handle = java::current_session();
+    let handle = java::current_raw();
     if handle == 0 {
         return;
     }

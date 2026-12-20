@@ -383,7 +383,8 @@ pub enum Stmt {
     For {
         init: Option<Box<Stmt>>,
         cond: Option<Expr>,
-        update: Option<Expr>,
+        /// 更新段：逗号分隔的多个表达式，每轮按顺序求值（Java 允许 `a++, b--`）。
+        update: Vec<Expr>,
         body: Box<Stmt>,
     },
     ForEach {

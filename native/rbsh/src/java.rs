@@ -105,8 +105,8 @@ thread_local! {
     /// 没拿到 env 时记下的待归还槽位（会话, 槽位），下次进入原生代码时统一归还。
     static PENDING_RELEASE: RefCell<Vec<(i64, i32)>> = const { RefCell::new(Vec::new()) };
 
-    /// 本线程缓存的句柄表块引用：(会话, 各块数组)。Kotlin 侧不会替换已有的块数组，
-    /// 只在换会话时整体丢弃。
+    /// 本线程缓存的句柄表块引用：(会话键, 各块数组)。会话键永不复用，所以缓存的键
+    /// 相同就一定是同一个会话；Kotlin 侧不会替换已有的块数组，换会话时整体丢弃。
     static HANDLE_CHUNKS: RefCell<(i64, Vec<Option<GlobalRef>>)> =
         const { RefCell::new((0, Vec::new())) };
 }
@@ -114,23 +114,34 @@ thread_local! {
 /// 每块槽位数是 2 的幂，与 Kotlin 侧 `HANDLE_CHUNK` 一致。
 const HANDLE_CHUNK_SHIFT: u32 = 10;
 
-/// 进入原生代码：记下本线程的 env，并归还之前攒下的槽位。返回的守卫离开作用域时清除记录，
-/// 之后的析构只登记到待归还列表，不会在已经离开 JNI 的线程上调用 JNI。
+/// 进入原生代码：记下本线程的 env，并归还之前攒下的槽位。返回的守卫离开作用域时把记录恢复成
+/// 进入前的值，之后的析构只登记到待归还列表，不会在已经离开 JNI 的线程上调用 JNI。
+///
+/// 必须恢复而不是清空：eval → Java 回调（`forEach` 里跑 lambda）→ `nativeLambdaCall`
+/// 是同线程嵌套进入，内层守卫若把记录清空，回到外层 eval 后剩余部分释放的对象
+/// 全部被推到待归还列表，外层明明还在原生调用里。
 pub fn enter_native(env: &mut JNIEnv) -> EnvGuard {
-    ENV_PTR.with(|p| p.set(env.get_raw()));
+    let prev = ENV_PTR.with(|p| p.replace(env.get_raw()));
     let pending = PENDING_RELEASE.with(|p| std::mem::take(&mut *p.borrow_mut()));
     for (session, slot) in pending {
         let _ = handle_release(env, session, slot);
     }
-    EnvGuard
+    EnvGuard { prev }
 }
 
-pub struct EnvGuard;
+pub struct EnvGuard {
+    prev: *mut jni::sys::JNIEnv,
+}
 
 impl Drop for EnvGuard {
     fn drop(&mut self) {
-        ENV_PTR.with(|p| p.set(std::ptr::null_mut()));
+        ENV_PTR.with(|p| p.set(self.prev));
     }
+}
+
+/// 自检用：当前线程上攒着、还没归还的句柄槽位数。
+pub fn pending_release_count() -> usize {
+    PENDING_RELEASE.with(|p| p.borrow().len())
 }
 
 fn release_slot(session: i64, slot: i32) {
@@ -163,7 +174,8 @@ fn handle_alloc(env: &mut JNIEnv, session: i64, obj: &JObject) -> Result<i32, St
         ReturnType::Primitive(Primitive::Int),
         &[JValue::Long(session), JValue::Object(obj)],
     ) {
-        Ok(JValueOwned::Int(n)) => Ok(n),
+        Ok(JValueOwned::Int(n)) if n >= 0 => Ok(n),
+        Ok(JValueOwned::Int(_)) => Err("Java object handle refused: the session is destroyed".into()),
         Ok(_) => Err("handleAlloc did not return an int".into()),
         Err(e) => {
             if let Some(msg) = take_exception_quiet(env, "handleAlloc") {
@@ -184,6 +196,10 @@ fn handle_release(env: &mut JNIEnv, session: i64, slot: i32) {
             ReturnType::Primitive(Primitive::Void),
             &[JValue::Long(session), JValue::Int(slot)],
         );
+    }
+    // 归还只是簿记，失败不影响脚本：槽位越界等异常在这里摘掉，不能留给下一条 JNI 调用。
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
     }
 }
 
@@ -259,7 +275,7 @@ pub fn handle_collect_weak(env: &mut JNIEnv, session: i64) -> Vec<(usize, i32)> 
         .collect()
 }
 
-/// 会话结束时清掉它的句柄表（整表丢弃，不再逐个归还）。
+/// 会话结束时清掉它的句柄表（整表丢弃，不再逐个归还）。`session` 是会话键。
 pub fn handle_destroy(env: &mut JNIEnv, session: i64) {
     // 会话可能在错误正抛回 Java 的途中释放（最后一个入口退出）：挂起异常先摘下来，
     // 清完表再放回去，不能在有挂起异常时做静态调用。
@@ -301,6 +317,12 @@ fn handle_chunk(env: &mut JNIEnv, session: i64, n: usize) -> Option<GlobalRef> {
         "handleChunk",
     )
     .ok()?;
+    // 表已销毁（或块下标越界）时 Kotlin 返回 null：不能缓存，更不能对它取元素——
+    // ART 上对 null 数组调用 GetObjectArrayElement 会直接中止进程。
+    if arr.is_null() {
+        let _ = env.exception_clear();
+        return None;
+    }
     let g = env.new_global_ref(&arr).ok();
     let _ = env.exception_clear();
     g
@@ -350,12 +372,25 @@ impl ObjRef {
 
     /// 当前局部帧内的对象引用；只能在 [`scoped`] 帧内使用。
     ///
-    /// 弱化的槽位经 Kotlin 读取；对象已被回收时按 lambda id 重建代理，不返回 null。
+    /// 弱化的槽位经 Kotlin 读取；对象已被回收时按 lambda id 重建代理。重建失败时
+    /// 把原因抛给宿主并返回 null——这些调用点（快路径、数组探测、`==`）没有上报通道，
+    /// 至少要清掉挂起异常并留下日志，不能让之后的 JNI 调用全部失败。
     pub fn load<'local>(&self, env: &mut JNIEnv<'local>) -> JObject<'local> {
+        match self.load_res(env) {
+            Ok(o) => o,
+            Err(e) => {
+                crate::log_error(env, &format!("rbsh: {e}"));
+                JObject::null()
+            }
+        }
+    }
+
+    /// 同 [`ObjRef::load`]，失败（弱化槽位的代理重建不出来）时返回错误而不是 null。
+    pub fn load_res<'local>(&self, env: &mut JNIEnv<'local>) -> Result<JObject<'local>, String> {
         match self.inner.kind.get() {
             RefKind::Handle { session, slot } => {
                 if !self.inner.weak.get() {
-                    return handle_load(env, session, slot);
+                    return Ok(handle_load(env, session, slot));
                 }
                 let Some((id, Some(class))) = self
                     .inner
@@ -364,9 +399,9 @@ impl ObjRef {
                     .as_ref()
                     .map(|h| (h.id, h.class.clone()))
                 else {
-                    return JObject::null();
+                    return Ok(JObject::null());
                 };
-                match handle_get(env, session, slot) {
+                Ok(match handle_get(env, session, slot) {
                     Some(o) => o,
                     None => match make_proxy_raw(env, session, id as i64, &class) {
                         Ok(o) => {
@@ -374,17 +409,21 @@ impl ObjRef {
                             self.inner.weak.set(false);
                             o
                         }
-                        Err(_) => JObject::null(),
+                        Err(e) => {
+                            return Err(format!(
+                                "failed to rebuild the collected lambda proxy: {e}"
+                            ))
+                        }
                     },
-                }
+                })
             }
-            RefKind::Global => self
+            RefKind::Global => Ok(self
                 .inner
                 .global
                 .borrow()
                 .as_ref()
                 .map(global_obj)
-                .unwrap_or_else(JObject::null),
+                .unwrap_or_else(JObject::null)),
         }
     }
 
@@ -411,7 +450,7 @@ impl ObjRef {
                 return Ok(GlobalRef::clone(g));
             }
         }
-        let obj = self.load(env);
+        let obj = self.load_res(env)?;
         if obj.is_null() {
             return Err("Java object is no longer available".into());
         }
@@ -455,8 +494,13 @@ pub fn pin_proxy(v: &Value) {
 }
 
 thread_local! {
-    /// 当前线程正在执行的会话句柄，用于给 Java 侧创建 lambda 标记对象。
+    /// 当前线程正在执行的会话键（[`crate::interp::Session::key`]，单调递增、永不复用）：
+    /// 句柄表的会话、lambda / 脚本回调标记对象里记的都是它。
     static CURRENT_SESSION: Cell<i64> = const { Cell::new(0) };
+
+    /// 当前线程最外层入口的原生句柄（裸地址），只有 `nativeSuspend` /
+    /// `nativeResume` 用它定位会话内存；它只在入口守卫存活期间有效，不交给 Java。
+    static CURRENT_RAW: Cell<i64> = const { Cell::new(0) };
 
     /// 最近一次错误的 Java 异常对象，供 catch 绑定真实 Throwable。
     static LAST_THROWABLE: RefCell<Option<GlobalRef>> = const { RefCell::new(None) };
@@ -723,6 +767,15 @@ pub fn current_session() -> i64 {
     CURRENT_SESSION.with(|c| c.get())
 }
 
+pub fn set_current_raw(h: i64) {
+    CURRENT_RAW.with(|c| c.set(h));
+}
+
+/// 当前线程入口守卫登记的原生句柄；0 表示不在任何会话入口内。
+pub fn current_raw() -> i64 {
+    CURRENT_RAW.with(|c| c.get())
+}
+
 const BRIDGE: &str = "me/lengyu/rbsh/engine/JavaBridge";
 
 const SIG_NEW: &str = "(Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/Object;";
@@ -776,35 +829,52 @@ fn global_obj<'local>(g: &GlobalRef) -> JObject<'local> {
     unsafe { JObject::from_raw(g.as_obj().as_raw()) }
 }
 
+/// 脚本字符串 → `java.lang.String`，按内部表示精确还原 UTF-16（见 `interp::SURR_BASE`）。
 fn new_string<'local>(env: &mut JNIEnv<'local>, s: &str) -> Result<JString<'local>, String> {
-    env.new_string(s).map_err(|e| e.to_string())
+    if !s.chars().any(|c| crate::interp::in_reserved(c as u32)) {
+        return env.new_string(s).map_err(|e| e.to_string());
+    }
+    let units = crate::interp::str_units(s);
+    let raw = env.get_raw();
+    // SAFETY: `units` 在调用期间有效，长度正确；NewString 会复制内容。
+    let j = unsafe {
+        ((**raw).NewString.unwrap())(raw, units.as_ptr(), units.len() as jni::sys::jsize)
+    };
+    if j.is_null() {
+        return Err("java.lang.OutOfMemoryError: NewString failed".into());
+    }
+    // SAFETY: j 是刚创建的局部引用，交给 JString 在当前帧内管理。
+    Ok(unsafe { JString::from_raw(j) })
 }
 
+/// `java.lang.String` → 脚本字符串的内部表示。Java 字符串是 UTF-16，允许孤立代理项，
+/// 必须按码元读出再编码（见 `interp::encode_units`）；经 Modified UTF-8 的
+/// `env.get_string` 走一遍会把它们变成替换字符。
 fn get_string(env: &mut JNIEnv, s: &JString) -> Result<String, String> {
-    // 必须走 String::from(JavaStr)：GetStringUTFChars 返回的是 Java 的 Modified UTF-8，
-    // 非 BMP 字符（emoji、𝓛𝓾𝓶𝓲𝓷𝓪𝓷𝓬𝓮 这类数学字母）会被拆成两个 UTF-16 代理项，
-    // 每个编码成 3 字节非法 UTF-8。CStr::to_string_lossy 会把这些字节逐个替换成 U+FFFD，
-    // 于是同一个昵称变成一串 "�"；String::from 内部用 CESU-8 解码，能正确还原。
-    let out = env
-        .get_string(s)
-        .map(String::from)
-        .map_err(|e| e.to_string())?;
-    // Java 字符串是 UTF-16，允许孤立代理项；Rust 字符串是 UTF-8，表示不了。
-    // 这种情况下 CESU-8 解码只能产出替换字符，宁可报错也不能让脚本拿到被改写的文本。
-    if out.contains('\u{FFFD}') {
-        let obj = unsafe { JObject::from_raw(s.as_raw()) };
-        let len = env
-            .call_method(&obj, "length", "()I", &[])
-            .ok()
-            .and_then(|v| v.i().ok());
-        if len != Some(out.chars().count() as i32) {
-            return Err(
-                "java.lang.IllegalArgumentException: string contains unpaired UTF-16 surrogate"
-                    .to_string(),
-            );
+    let raw = env.get_raw();
+    // SAFETY: `s` 是有效的 java.lang.String；GetStringLength / GetStringRegion 不分配内存，
+    // 没有需要释放的指针。
+    let len: jni::sys::jsize =
+        unsafe { ((**raw).GetStringLength.unwrap())(raw, s.as_raw().cast()) };
+    if env.exception_check().unwrap_or(true) {
+        return Err("java.lang.String.length failed".into());
+    }
+    let mut units: Vec<u16> = vec![0; len.max(0) as usize];
+    if len > 0 {
+        unsafe {
+            ((**raw).GetStringRegion.unwrap())(
+                raw,
+                s.as_raw().cast(),
+                0,
+                len,
+                units.as_mut_ptr(),
+            )
+        };
+        if env.exception_check().unwrap_or(true) {
+            return Err("java.lang.String.getChars failed".into());
         }
     }
-    Ok(out)
+    Ok(crate::interp::encode_units(&units))
 }
 
 /// 桥接上下文，即错误消息的前缀。
@@ -966,6 +1036,7 @@ struct Cache {
     byte: Option<Wrapper>,
     short: Option<Wrapper>,
     /// 类名 → 全局类引用；`None` 表示这个类名 JNI 找不到。
+    /// 条目数达到 [`CLASS_CACHE_LIMIT`] 后整表清空，见该常量的说明。
     classes: Mutex<HashMap<String, Option<GlobalRef>>>,
     /// Java 类的不变事实（有无某方法、是否接口、可赋值性），
     /// 键为用 `\u{1}` 连接的参数，值为结论。
@@ -977,6 +1048,11 @@ struct Cache {
 }
 
 static CACHE: OnceLock<Cache> = OnceLock::new();
+
+/// 类引用缓存的条目上限。每条命中项持有一个 JNI 全局引用，而 ART 的全局引用表有上限
+/// （约 5 万个），脚本不断生成新的类名去加载时无上限的缓存会把它耗尽，之后所有
+/// `FindClass` 都失败。超限后整表清空重建：只是多几次 `FindClass`，不影响结果。
+const CLASS_CACHE_LIMIT: usize = 4096;
 
 /// `StringBuilder` / `List` 上几个高频实例方法的方法 ID。
 ///
@@ -1185,6 +1261,8 @@ enum Boxed {
     Double,
     Float,
     Char,
+    Byte,
+    Short,
 }
 
 fn wrapper_of(c: &Cache, k: Boxed) -> Option<&Wrapper> {
@@ -1195,20 +1273,9 @@ fn wrapper_of(c: &Cache, k: Boxed) -> Option<&Wrapper> {
         Boxed::Double => c.double.as_ref(),
         Boxed::Float => c.float.as_ref(),
         Boxed::Char => c.char.as_ref(),
+        Boxed::Byte => c.byte.as_ref(),
+        Boxed::Short => c.short.as_ref(),
     }
-}
-
-/// 把基本类型装箱成包装类对象。
-/// `byte` / `short` 没有缓存包装器，直接按原类型装箱。
-fn box_narrow<'local>(
-    env: &mut JNIEnv<'local>,
-    class: &str,
-    sig: &str,
-    arg: JValue,
-) -> Result<JObject<'local>, String> {
-    let cls = env.find_class(class).map_err(|e| e.to_string())?;
-    env.new_object(&cls, sig, &[arg])
-        .map_err(|e| e.to_string())
 }
 
 fn box_prim<'local>(
@@ -1235,6 +1302,8 @@ fn box_prim<'local>(
                 Boxed::Double => ("java/lang/Double", "(D)Ljava/lang/Double;"),
                 Boxed::Float => ("java/lang/Float", "(F)Ljava/lang/Float;"),
                 Boxed::Char => ("java/lang/Character", "(C)Ljava/lang/Character;"),
+                Boxed::Byte => ("java/lang/Byte", "(B)Ljava/lang/Byte;"),
+                Boxed::Short => ("java/lang/Short", "(S)Ljava/lang/Short;"),
             };
             let cls = env.find_class(class).map_err(|e| e.to_string())?;
             let ret = env
@@ -1293,15 +1362,17 @@ pub fn to_java<'local>(env: &mut JNIEnv<'local>, v: &Value) -> Result<JObject<'l
         d.set(n);
         n
     });
+    // 守卫必须先于上限检查创建：超限走的也是本函数的 return，否则这次
+    // 递归累加的深度永远不会减回去，该线程之后的实参转换会一直报同一个错。
+    let _guard = ToJavaDepth;
     if depth > 64 {
         return Err("array nesting too deep or self-referencing array".to_string());
     }
-    let _guard = ToJavaDepth;
     match v {
         Value::Null => Ok(JObject::null()),
         Value::Bool(b) => box_prim(env, Boxed::Bool, JValue::Bool(*b as u8)),
-        Value::Byte(i) => box_narrow(env, "java/lang/Byte", "(B)V", JValue::Byte(*i as i8)),
-        Value::Short(i) => box_narrow(env, "java/lang/Short", "(S)V", JValue::Short(*i as i16)),
+        Value::Byte(i) => box_prim(env, Boxed::Byte, JValue::Byte(*i as i8)),
+        Value::Short(i) => box_prim(env, Boxed::Short, JValue::Short(*i as i16)),
         Value::Int(i) => {
             if *i >= i32::MIN as i64 && *i <= i32::MAX as i64 {
                 box_prim(env, Boxed::Int, JValue::Int(*i as i32))
@@ -1320,7 +1391,7 @@ pub fn to_java<'local>(env: &mut JNIEnv<'local>, v: &Value) -> Result<JObject<'l
         // 值离开 Rust 交给 Java：代理一旦传出去就可能被 Java 长期持有并回调。
         Value::Obj(g) => {
             pin_proxy(v);
-            Ok(g.load(env))
+            g.load_res(env)
         }
         // 脚本 lambda 转成 Java 侧标记对象，由 JavaBridge 在需要时生成接口代理
         Value::Lambda(c) => {
@@ -1345,7 +1416,7 @@ pub fn to_java<'local>(env: &mut JNIEnv<'local>, v: &Value) -> Result<JObject<'l
                 return Ok(JObject::null());
             }
             Ok(match class_object_inner(env, name) {
-                Ok(Value::Obj(g)) => g.load(env),
+                Ok(Value::Obj(g)) => g.load_res(env)?,
                 _ => JObject::null(),
             })
         }
@@ -1460,7 +1531,7 @@ pub fn to_java<'local>(env: &mut JNIEnv<'local>, v: &Value) -> Result<JObject<'l
                     let arr = match elem_class {
                         Some(name) => match class_object_inner(env, name) {
                             Ok(Value::Obj(g)) => {
-                                let cls: JClass = g.load(env).into();
+                                let cls: JClass = g.load_res(env)?.into();
                                 env.new_object_array(n, &cls, JObject::null())
                             }
                             _ => env.new_object_array(n, "java/lang/Object", JObject::null()),
@@ -1718,8 +1789,9 @@ fn call_bridge_ret<'local, 'a>(
 ) -> Result<(Kind, JObject<'local>), String> {
     let holder = call_bridge(env, method, sig, args, ctx)?;
     // 必须在后续任何桥接调用之前读：容器按线程复用，下次调用会覆盖。
+    // 读不到就不能把 holder 本体当返回值交给脚本：那是个静默的错误值。
     let Some(ids) = ret_fields(env, &holder) else {
-        return Ok((Kind::Other, holder));
+        return Err("RetHolder: tag/value fields not found".to_string());
     };
     let tag = env.get_field_unchecked(&holder, &ids.0, INT);
     let value = env.get_field_unchecked(&holder, &ids.1, ReturnType::Object);
@@ -1727,9 +1799,11 @@ fn call_bridge_ret<'local, 'a>(
         (Ok(JValueOwned::Int(t)), Ok(JValueOwned::Object(value))) => {
             Ok((kind_from_tag(t), JObject::from(value)))
         }
-        _ => {
+        (tag, value) => {
             let _ = env.exception_clear();
-            Ok((Kind::Other, holder))
+            Err(format!(
+                "RetHolder: failed to read tag/value ({tag:?}, {value:?})"
+            ))
         }
     }
 }
@@ -2214,7 +2288,8 @@ fn from_java_kind(env: &mut JNIEnv, kind: Kind, obj: JObject) -> Result<Value, S
         // lambda / 方法引用标记对象：尽量还原成原闭包，保证 `f == g`、`.name` 等语义。
         // 闭包已不在会话的 lambda 表里（跨 eval）时退回普通 Java 对象。
         Kind::Lambda => {
-            if let Ok(JValueOwned::Long(id)) = env.get_field(&obj, "id", "J") {
+            let f = env.get_field(&obj, "id", "J");
+            if let Ok(JValueOwned::Long(id)) = f {
                 if let Some(v) = crate::interp::lambda_value_by_id(id) {
                     return Ok(v);
                 }
@@ -3205,19 +3280,29 @@ pub fn make_iter(env: &mut JNIEnv, v: &Value) -> Result<Option<Value>, String> {
 pub fn iter_next(env: &mut JNIEnv, it: &Value) -> Result<Option<Value>, String> {
     scoped(env, 8, |env| {
         let obj = to_java(env, it)?;
-        let more = env
-            .call_method(&obj, "hasNext", "()Z", &[])
-            .map_err(|e| e.to_string())?
-            .z()
-            .map_err(|e| e.to_string())?;
+        // hasNext / next 抛出的异常要在这里取走并登记，否则挂起异常会被当成下一次
+        // Java 调用的错误，脚本的 catch 也绑不到真正的异常对象。
+        let ctx = || Ctx::Pair("iterate ", "Iterator");
+        let more = match env.call_method(&obj, "hasNext", "()Z", &[]) {
+            Ok(v) => v,
+            Err(e) => {
+                return Err(take_exception(env, ctx()).unwrap_or_else(|| e.to_string()));
+            }
+        };
+        let more = match more.z() {
+            Ok(b) => b,
+            Err(e) => return Err(e.to_string()),
+        };
         if !more {
             return Ok(None);
         }
-        let el = env
-            .call_method(&obj, "next", "()Ljava/lang/Object;", &[])
-            .map_err(|e| e.to_string())?
-            .l()
-            .map_err(|e| e.to_string())?;
+        let el = match env.call_method(&obj, "next", "()Ljava/lang/Object;", &[]) {
+            Ok(v) => v,
+            Err(e) => {
+                return Err(take_exception(env, ctx()).unwrap_or_else(|| e.to_string()));
+            }
+        };
+        let el = el.l().map_err(|e| e.to_string())?;
         from_java_inner(env, el).map(Some)
     })
 }
@@ -3249,7 +3334,7 @@ fn raw_array_len(env: &JNIEnv, obj: &JObject) -> Option<i32> {
 fn java_array_obj<'local>(env: &mut JNIEnv<'local>, v: &Value) -> Result<JObject<'local>, String> {
     match v {
         Value::Obj(g) => {
-            let obj = g.load(env);
+            let obj = g.load_res(env)?;
             if obj.is_null() {
                 Err("java.lang.NullPointerException: array is null".to_string())
             } else {
@@ -3628,6 +3713,9 @@ fn class_ref(env: &mut JNIEnv, name: &str) -> Option<GlobalRef> {
         }
     };
     if let Ok(mut classes) = c.classes.lock() {
+        if classes.len() >= CLASS_CACHE_LIMIT && !classes.contains_key(name) {
+            classes.clear();
+        }
         classes.insert(name.to_string(), found.clone());
     }
     found
@@ -3672,6 +3760,30 @@ fn is_interface_inner(env: &mut JNIEnv, class: &str) -> Result<bool, String> {
 ///
 /// 脚本 lambda 的参数一律按 Object 绑定，没有真实签名，只能靠这个数做
 /// cast / instanceof 的兼容性判断（对标 bsh 的 `BshLambda.isAssignable`）。
+/// 没有声明类型时，按 SAM 方法名和参数个数在常见函数式接口里找一个能适配的；找不到返回 None。
+pub fn sam_interface_for(env: &mut JNIEnv, method: &str, arity: usize) -> Option<String> {
+    scoped(env, 8, |env| sam_interface_for_inner(env, method, arity)).ok().flatten()
+}
+
+fn sam_interface_for_inner(env: &mut JNIEnv, method: &str, arity: usize) -> Result<Option<String>, String> {
+    let m = new_string(env, method)?;
+    let bridge = env.find_class(BRIDGE).map_err(|e| e.to_string())?;
+    let r = env.call_static_method(
+        bridge,
+        "samInterfaceFor",
+        "(Ljava/lang/String;I)Ljava/lang/String;",
+        &[JValue::Object(&m), JValue::Int(arity as i32)],
+    );
+    let _ = take_exception_quiet(env, "samInterfaceFor");
+    match r {
+        Ok(JValueOwned::Object(o)) if !o.is_null() => {
+            let js = JString::from(o);
+            Ok(Some(get_string(env, &js)?))
+        }
+        _ => Ok(None),
+    }
+}
+
 pub fn functional_arity(env: &mut JNIEnv, class: &str) -> i32 {
     scoped(env, 4, |env| functional_arity_inner(env, class)).unwrap_or(-1)
 }
@@ -3963,6 +4075,14 @@ fn is_instance_inner(env: &mut JNIEnv, v: &Value, class: &str) -> Result<bool, S
 
 /// 调用宿主（Kotlin `BshHost`）的回调方法。
 pub fn host_call(env: &mut JNIEnv, host: &GlobalRef, method: &str, text: &str) {
+    // 回给宿主的文本只用于显示：孤立代理项的标记码点换成替换字符。
+    let text_owned;
+    let text = if text.chars().any(|c| crate::interp::in_reserved(c as u32)) {
+        text_owned = crate::interp::display_text(text);
+        &text_owned
+    } else {
+        text
+    };
     let _ = scoped(env, 8, |env| host_call_inner(env, host, method, text));
 }
 
