@@ -55,7 +55,7 @@ engine.close();
 | 支持 | 说明 |
 |---|---|
 | `//`、`/* */` | 常规注释 |
-| 数字字面量 | `123`（→ `int`/i32）、`123L`、`1.5`（→ `double`/f64）、`1.5f`（→ `float`/f32）、`0x1F`；十进制 `int` 字面量超过 `2147483647` 报 `Parse error: integer number too large`（`-2147483648` 是合法特例，`long` 要写 `2147483648L`） |
+| 数字字面量 | `123`（→ `int`/i32）、`123L`、`1.5`（→ `double`/f64）、`1.5f`（→ `float`/f32）、`0x1F`、`0b1010`；十进制 `int` 字面量超过 `2147483647` 报 `Parse error: integer number too large`（`-2147483648` 是合法特例，`long` 要写 `2147483648L`）。数字分隔符 `_` 与 Java 规则一致：只能夹在两个数字之间，`1_000`、`0x1_F`、`0b1_0`、`1_0.5_5` 合法，`1000_`、`0x_1`、`1__0`、`1_.0`、`1_e2` 报 `Parse error at line N col M: Underscore must be between digits` |
 | `char` 字面量 | `'a'`、`'\n'`、`'\uD800'`（孤立代理项也合法），`char` 是独立类型，不是 int |
 | 字符串 | 普通字符串 + 文本块 `""" ... """`（Java 15） |
 | 转义 | Java 常规转义（`\n \t \\ \" \' \uXXXX` 等） |
@@ -70,7 +70,7 @@ engine.close();
 | `while` / `do ... while` | ✅ | |
 | 经典 `for` | ✅ | 初始化/条件/迭代表达式 |
 | 增强 `for (T x : iterable)` | ✅ | 支持 Java 数组、`Iterable`，以及脚本对象上的 `iterator()`；与 Java 一致，**String 不可迭代**（`for (char c : "abc")` 类型检查与运行时都报 `for-each not applicable to expression type: java.lang.String`） |
-| `switch` 语句（冒号 / 箭头） | ✅ | int、String、enum 常量、`case null` |
+| `switch` 语句（冒号 / 箭头） | ✅ | int、String、enum 常量、`case null`。箭头右侧必须是表达式、块或 `throw`，与 Java 一致：`case 1 -> ;` 报 `unexpected statement in case: expected an expression, block or throw statement after '->'`（空语句只能用于冒号形式，`case 1: ;` 合法） |
 | `switch` 表达式 + `yield` | ✅ | Java 14；`yield` 只给 switch 表达式供值，写在 switch **语句**里报 `yield only allowed in a switch expression`，不静默丢弃 |
 | `switch` 模式匹配 + `when` 守卫 | ✅ | Java 21 子集 |
 | `try / catch / finally` | ✅ | multi-catch `catch (A \| B e)` 也支持 |
@@ -93,7 +93,7 @@ engine.close();
 | `record` | ✅ | 含紧凑构造器、`record` 解构模式；`hashCode` 与 Java 完全一致：`31*h + 组件哈希` 按 int 32 位回绕；`long` / `double` 组件取 `(int)(bits ^ bits>>>32)`，`float` / `double` 的 NaN 先归一（`0x7fc00000` / `0x7ff8000000000000`） |
 | `@interface` | ✅ 声明可解析 | **注解不保留**：运行期拿不到，`@Retention` 之类的元注解也无实际效果 |
 | `sealed` / `non-sealed` / `permits` | ✅ | 解析阶段做合法性校验（未声明、非直接子类型、子类型未标 final/sealed/non-sealed 都会报错）；校验递归覆盖嵌套类型（`Outer.Inner`），不只顶层类 |
-| 泛型类/方法、`<T extends X>`、通配符 `? extends/super` | ✅ 语法 + 有限检查 | 运行期擦除，类型检查只对「可确定」的部分报错；非静态内部类可引用外层的类型参数，静态嵌套类 / 嵌套 record / 嵌套接口看不到外层类型参数 |
+| 泛型类/方法、`<T extends X>`、通配符 `? extends/super` | ✅ 语法 + 有限检查 | 运行期擦除，类型检查只对「可确定」的部分报错；非静态内部类可引用外层的类型参数，静态嵌套类 / 嵌套 record / 嵌套接口看不到外层类型参数。声明位置的 `<`、`>>`、`>>>` 与比较/移位运算的歧义按 Java 的方式消解：`boolean b = a < b >> c > 0;`、`a >>> 2` 是表达式，`List<List<String>> x` 是泛型声明。两者的 token 序列完全相同时（如漏写一个 `>` 的 `List<String> bad = null;`）按表达式解析，错误从 `Parse error` 变成 `EvalError` |
 | `static` / `final` / `abstract` / `default` 方法 | ✅ | `default` 接口方法可被重写 |
 | 构造器（含重载） | ✅ | `new Foo(...)` 按参数选构造器 |
 | varargs | ✅ | |
@@ -126,7 +126,7 @@ engine.close();
 | 脚本类反射 | `B.class.getField("x")` 是**非 Declared** 语义：沿 `extends` 链查找，返回声明该字段的类（`getDeclaringClass()` 是父类）；`getDeclaredField` 只看当前类，与 Java 一致；找不到抛 `NoSuchFieldException` 并列出可用字段（含继承来的） |
 | 数组 | Java 数组 ↔ 脚本数组互通，但**按值拷贝**：脚本数组传给 Java 后，Java 内的修改不会回写脚本；反之亦然。要共享修改就把结果作为返回值带回来。跨桥时按组件类型生成真实数组（`int[][]` 就是 `[[I`、`String[]` 就是 `[Ljava.lang.String;`），能直接匹配 `f(int[][])` / `String.join(sep, String...)` 这类签名；组件类型解析不出（脚本类、来源不明）时退化成 `Object[]` |
 | 集合遍历 | `Iterable`、数组都能用于增强 for；`List/Map/Set` 直接可用；String 不可迭代（与 Java 一致） |
-| lambda → Java | 脚本 lambda 自动生成实现目标**函数式接口**的 `Proxy`（不能代理抽象类） |
+| lambda → Java | 脚本 lambda 自动生成实现目标**函数式接口**的 `Proxy`（不能代理抽象类）。lambda 经 Java 容器取回后（如 `list.get(0)`）仍是脚本闭包，调用方法时按**方法名 + 参数个数**匹配接口：脚本里定义的接口直接执行；`Runnable`、`Callable`、`Comparator`、`java.util.function.*` 等常见函数式接口自动适配；其他第三方接口需要强转，如 `((MyCallback) list.get(0)).run()`。这与 Java 不同（Java 要求 `List<IntSupplier>` 才能直接调），因为引擎不跟踪泛型实参 |
 | 脚本对象 → Java | 默认是 `ScriptHandle` 标记对象，Java 侧不能直接当接口用；`this.getInterface(XxxInterface.class)` 才会生成接口代理（`equals/hashCode/toString` 回调脚本） |
 | 异常 | Java 异常可被 `catch (Exception e)` 捕获，`e.getMessage()`、`e.toString()` 可用 |
 | `Class.forName(String)` | 特殊处理：用桥所在 ClassLoader，不依赖调用者敏感 API |
@@ -142,11 +142,11 @@ engine.close();
 | 未命名变量 `_`（Java 22） | 不支持 |
 | 隐式类 / 实例 `main`（Java 21 预览） | 不支持，脚本是「顶层语句流」 |
 | 注解运行期反射 | 注解只被解析跳过，不留存 |
-| 匿名内部类 `new Runnable() { ... }` | **未实测，不要依赖**；请改用 lambda |
+| 匿名内部类 `new Runnable() { ... }` | ✅ 已实测 | 接口、脚本抽象类、非 final 的 Java 类（抽象或具体均可，可带构造器实参）都能用。继承 Java 类时宿主会在运行期生成真实子类（类名形如 `rbsh.gen.S…`），实例可以交给 Java API，由 Java 回调脚本方法；`super.m()` 调用 Java 父类的方法。细节和未验证的部分见 7.3 #26 |
 | `synchronized` 语义 | 持有 Java 对象身份时是真实 JVM 监视器（可重入、异常也释放）；字符串/装箱值/脚本对象锁退化为顺序执行 |
 | 编译期常量 | 没有常量折叠，`final` 只是修饰；因此 `case` 标签允许写变量（运行期比较），不要按 Java 的「必须常量」理解 |
 | 泛型真实性 | 全部擦除；`List<String>` 和 `List<Integer>` 运行期无区别 |
-| 调试 | 无断点/单步；错误只有行号 + 消息文本 |
+| 调试 | 无断点/单步；解析错误带行号和列号（`Parse error at line N col M: ...`），运行期错误带行号 + 消息文本。行号按 Java 规则计数，LF、CRLF、裸 CR 都算换行 |
 | 沙箱 | 无任何安全限制，脚本可反射访问应用内任意类 |
 
 ---
@@ -271,9 +271,9 @@ Object r = engine.callFunction("add", 1, 2);   // 直接调脚本顶层函数
 | 无 `module-info` 语义 | 写不报错，但完全被忽略 |
 | 无字符串模板 / `_` / 隐式类 | Java 21 预览、Java 22 特性都不支持 |
 | 注解不保留 | 不能在脚本里做「运行期读注解」的框架 |
-| 匿名内部类未支持（未实测） | 用 lambda 或脚本类实现接口 |
+| 匿名内部类不能继承 final 类 | `new String("a") { }` 报 `EvalError: an anonymous class cannot extend the final Java class String`，与 Java 的编译错误一致 |
 | 无编译期常量 | 没有常量折叠，`final` 只是修饰；`case` 标签可以写变量（运行期比较） |
-| 无调试器 | 只有 `Parse error at line N` / 运行期异常文本 |
+| 无调试器 | 解析错误 `Parse error at line N col M`，运行期异常文本带行号 |
 | 无沙箱 | 脚本权限 = 宿主应用权限，可读文件、反射任意类 |
 | Android 隐藏 API | 受系统 non-SDK 限制，`@UnsupportedAppUsage` 之类会被拦 |
 | Compose 应用没有 `R.id` / `R.layout` | 本仓库 APK 里只有 `R$color/drawable/mipmap/string/style`；别的项目若有 XML 布局则 `R.id` 存在（前提是不被 R8 裁掉） |
@@ -287,6 +287,8 @@ Object r = engine.callFunction("add", 1, 2);   // 直接调脚本顶层函数
 | `1.0 / 2` | `0.5` |
 | `long` 与 `int` 混算 | 提升到 long；`Integer`/`Long` 包装对象用 `==` 比较是引用比较（与 Java 一致） |
 | `float` 字面量 | `1.5` 是 f64；要 f32 写 `1.5f` |
+| 浮点数转字符串 | `print`、字符串拼接与 `Double.toString` / `Float.toString` 一致：绝对值在 `[1e-3, 1e7)` 内用小数并至少保留一位（`100.0`、`0.001`、`1234567.89`），其余用科学计数法（`1.0E20`、`1.0E-4`、`4.9E-324`）；`0.0`、`-0.0`、`NaN`、`Infinity` 同 Java |
+| 数字下划线 | 见 1.1：`_` 只能夹在两个数字之间，位置不对直接报解析错误 |
 | `byte` / `short` | 没有独立 Value，按 int 处理；传给 Java 方法按目标参数类型装箱 |
 | `char` | 独立类型，按 Java 的 16 位无符号语义保存：`'\uD800'` 这类孤立代理项合法，`(char) 0xD800` 得 55296（越界按低 16 位截断），`++` 自 0xFFFF 回绕到 0；`"a".charAt(0) == 'a'` 为 true，`char + int` 得 int。孤立代理项 `print` 时输出 `\uD800` 转义文本 |
 | 数组协变 | 组件类型不同的对象数组 `System.arraycopy` 交回 JVM 抛 `ArrayStoreException`；编译期可赋值性按 Java 规则：基本类型组件的数组（`int[]`）不能赋给/强转 `Object[]`，但 `int[][]` 可以（组件 `int[]` 本身是引用类型），多维数组也能直接赋给 `Object` |
@@ -465,6 +467,10 @@ public interface BshHost {
 | `activity` | `Object activity()` | 脚本用：拿宿主 Activity |
 | `attach` | `void attach(Activity activity)` | 宿主安装 Activity（弱引用） |
 | `ui` | `void ui(Runnable action)` | 脚本用：切主线程执行并等结果 |
+| `samInterfaceFor` | `String samInterfaceFor(String methodName, int arity)` | 在常见函数式接口列表里找 SAM 方法名和参数个数都匹配的接口，找不到返回 null（从容器取出的无类型 lambda 调用方法时使用） |
+| `superInvokeRet` | `RetHolder superInvokeRet(Object self, String superName, String name, Object[] args)` | 脚本子类里的 `super.m()`：对 Java 父类做非虚调用（`MethodHandles.unreflectSpecial`），不经过子类的重写 |
+
+> 上表只列出主要方法。`JavaBridge` 里另有若干内部辅助方法（句柄分配 `handle*`、带返回标签的 `*Ret` 系列、匿名子类相关的 `makeSubclass` / `subclassInvoke` / `scheduleSubclass`、回调保护 `topLevelCallback` 等），它们同样经 Rust 按名字静态调用，改名或改签名前先在 `java.rs` 里搜索方法名。
 
 `typeTag` 常量（Rust `Kind` 必须与此一致）：
 
@@ -472,19 +478,22 @@ public interface BshHost {
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|
 | 类型 | null | 数组 | String | int | long | double | float | boolean | char | 脚本对象 | 其他 | byte | short |
 
-### 5.5 `NativeBsh`：JNI 符号（9 个 native 方法）
+### 5.5 `NativeBsh`：JNI 符号（11 个 native 方法）
 
 | Kotlin/Java 声明 | 说明 |
 |---|---|
-| `nativeCreate(BshHost host): long` | 建会话，返回 handle |
+| `nativeCreate(BshHost host, long key): long` | 建会话，返回 handle |
 | `nativeEval(long h, String script, String path, String root): int` | 执行脚本，0=成功 |
 | `nativeDestroy(long h)` | 销毁会话 |
 | `nativeLambdaCall(long h, long id, String method, Object[] args): Object` | lambda 代理回调 |
 | `nativeScriptCall(long h, long id, String method, Object[] args): Object` | 脚本对象代理回调 |
+| `nativeSubclassCall(long h, long token, String method, Object self, Object[] args): Object` | 匿名子类的方法回调 |
 | `nativeSetGlobal(long h, String name, Object value): int` | 注入全局变量 |
 | `nativeDefineFunction(long h, String name, Object receiver, String method): int` | 注入函数 |
 | `nativeHasFunction(long h, String name): boolean` | 是否有顶层函数 |
 | `nativeCallFunction(long h, String name, Object[] args): Object` | 调顶层函数 |
+| `nativeSuspend(): boolean` | 放开闸门前摘下本线程的调用帧；返回 false 表示摘帧失败，不能放行 |
+| `nativeResume()` | 重新持有闸门后把调用帧接回 |
 
 Kotlin 这一层还负责闸门：`releaseGate(): Int` / `reacquireGate(Int)` / `tryEnterGate(): Boolean` / `exitGate()`。
 
@@ -499,12 +508,15 @@ final class ScriptHandle { final long session, id; /* equals/hashCode/toString �
 - `ScriptHandle.equals/hashCode/toString` **必须**回调脚本（本仓库已实现），否则脚本对象放进 `HashSet` / `Map` 会退化成引用比较；
 - 代理创建走 `Proxy.newProxyInstance`，所以脚本对象/lambda **只能实现接口**，不能代理抽象类。
 
-#### 抽象类 / 具体类：宿主侧 adapter
+#### 抽象类 / 具体类：宿主动态生成真实子类
 
-`new SomeJavaClass(){...}` 在静态检查期就报
-`an anonymous class cannot extend the Java class ...`：`Proxy` 只能实现接口，脚本也没有
-「继承 Java 类」的通道（脚本类的 `super` 只认脚本类）。要回调进脚本，在宿主侧写一个真实子类，
-把方法转发成脚本顶层函数即可：
+`new SomeJavaClass(实参) { ... }` 不走 `Proxy`：宿主在运行期生成一个真实的子类
+（类名形如 `rbsh.gen.S…`，见 `JavaBridge.makeSubclass`），类体里重写的方法按 token 回到脚本
+闭包（`subclassInvoke` → `nativeSubclassCall`）。所以实例可以直接交给 Java API，
+父类不能是 final（`new String("a") { }` 报 `an anonymous class cannot extend the final Java class String`）。
+已实测的范围见 7.3 #26；以下情况仍建议在宿主侧写 adapter。
+
+宿主侧 adapter 的做法是写一个真实子类，把方法转发成脚本顶层函数：
 
 ```kotlin
 // 宿主侧（Kotlin）：真实继承抽象类，方法转发到脚本
@@ -524,7 +536,8 @@ view.setOutlineProvider(provider);
 ```
 
 `callFunction` 在脚本工作线程上重入是安全的（同线程直接执行），所以这种「Java → 脚本」
-回调不会死锁。代价是每个需要被继承的抽象类都要在宿主写一个薄 adapter。
+回调不会死锁。与动态子类相比，adapter 的代码在编译期确定，适合需要继承多个层级、
+要在构造器里调用方法、或父类是宿主自己的类而动态生成没有验证过的场景。
 
 ### 5.7 ProGuard / R8
 
@@ -741,6 +754,7 @@ int rc = engine.eval(src, path, root);        // 关键：path + root 都要给
 | 5 | 只有 `JavaBridge.ui()` 等少数路径会 `releaseGate` | 自定义桥若在 Java 里等另一线程回头调脚本，必须自己 `releaseGate/reacquireGate`，否则互等 10 秒超时 |
 | 6 | lambda、方法引用、脚本对象三种注册表都在**每次 eval 开头清空**，Kotlin 侧 `JavaBridge.scriptProxies` 代理缓存同时清空 | 同一次 eval 内注册的代理，在本次执行期间（含 Java 异步回调）可正常使用，且同一脚本对象多次传给 Java 会复用同一个代理对象；上一次 eval 留下的代理再回调会报 `lambda is no longer valid` / `method reference is no longer valid` / `script object is no longer valid`。需要跨 eval 的长期回调，就在新一次 eval 里重新注册 |
 | 7 | `close()` 幂等，关闭后 handle 置 0 | Activity 销毁时先取消自己的任务再 `close()`；关闭后再 eval 返回错误码 |
+| 7a | 脚本自己起的线程（`new Thread(r).start()`、线程池任务、定时器）里执行脚本回调时，如果当前线程**不在**脚本调用链上（即这次回调不是由某次 eval / `lambdaCall` 同步触发的），回调出错不会把异常抛给 Java 线程 | 错误文本照常走 `onError`，并记一条 logcat `script callback failed`（tag `rbsh`）；该次回调到此为止，按返回类型返回 `0` / `false` / `null`，**进程不会退出**。修复前这类错误是未捕获异常，会直接杀掉进程。仍处在脚本调用链上的回调（如 `list.sort(cmp)` 触发的比较）照常抛出，交给脚本自己的 `try/catch` |
 | 8 | 会话不持久化 | 进程重启后全局变量、函数、脚本类全部丢失，源码需要宿主自己存盘 |
 
 ### 7.2 输出、结果与错误
@@ -753,7 +767,7 @@ int rc = engine.eval(src, path, root);        // 关键：path + root 都要给
 | 12 | 失败返回非 0，同时 `onError` 已收到文本 | 返回码和错误回调都要处理；错误文本首行是 `Parse error:` / `EvalError: ` / `java.xxx` |
 | 13 | `catch (Exception e)` 绑定的是真实 `Throwable`（`LAST_THROWABLE`） | 不要只把异常当字符串打印，可以 `e.getMessage()`、`e.getClass().getName()` |
 | 14 | 三个回调可能都在 worker 线程 | 更新 UI 必须 `post` 到主线程 |
-| 14a | 回调失败（lambda / 脚本对象 / `callFunction`）走两条通道 | 先 `onError` 拿到文本，再向 Java 调用方抛 `ScriptError`（栈顶是脚本函数）；不要只 catch 异常而忽略日志 |
+| 14a | 回调失败（lambda / 脚本对象 / `callFunction`）走两条通道 | 先 `onError` 拿到文本，再向 Java 调用方抛 `ScriptError`（栈顶是脚本函数）；不要只 catch 异常而忽略日志。例外：不在脚本调用链上的线程（脚本自己起的线程、线程池等）只走 `onError` 和日志，向 Java 返回默认值，见 7.1 #7a |
 | 14b | `BshEngine.create` 返回 null 时 | session 初始化失败或 native 侧 panic，原因会走 `onError`，同时 logcat 里有一条 tag 为 `rbsh` 的 `Log.e`；排查看这两处 |
 
 ### 7.3 表达式语义差异（和 Java 不完全一样）
@@ -766,13 +780,14 @@ int rc = engine.eval(src, path, root);        // 关键：path + root 都要给
 | 18 | 数值形参 | 会自动收窄/拓宽（`byte`/`short`/`int`/`long`/`float`/`double`），溢出不报错，别依赖具体截断结果 |
 | 19 | char 与 String | `'a'` 是 Char、`"a"` 是 Str；Char 传 String 形参会转成字符串，**String 传 char 形参不会**，会报没有匹配方法 |
 | 19a | 孤立代理项 | `char` 按 16 位保存，`'\uD800'`、`new char[]{'\uD800'}`、Java 返回的 char[] 都原样保留。但 **Rust 的 String 是 UTF-8，存不了孤立代理项**：Java 方法返回含孤立代理项的 String 时，脚本侧会直接报 `java.lang.IllegalArgumentException: string contains unpaired UTF-16 surrogate`，而不是把它变成 `"���"`。正常文本（含 emoji 等非 BMP 字符）不受影响 |
-| 20 | 泛型 | 运行期擦除，`List<String>` 取出来是 Object，要强转；静态类型检查由 `typecheck` 做 |
+| 20 | 泛型 | 运行期擦除，`List<String>` 取出来是 Object，要强转；静态类型检查由 `typecheck` 做。例外是 lambda：从容器取出后可以直接调用接口方法，引擎按方法名匹配（见 1.5 的 lambda → Java） |
+| 20a | 语句末尾的分号 | 输入正好结束时可以省略：`eval("1 + 2")` 返回 `3`，`int y = 5; y` 返回 `5`，脚本文件最后一条语句不带分号也能执行（BeanShell 行为）。语句**中间**缺分号仍然报错（`int a = 1 int b = 2`） |
 | 21 | 数组协变 | `Object[] a = new String[1]; a[0] = 1;` 抛 `ArrayStoreException`（JVM 行为）；脚本数组跨桥是**整块拷贝**，Java 侧改了不会回写 |
 | 22 | `synchronized (x) { ... }` | 对标 Java：对 Java 对象/类字面量真正 `MonitorEnter` / `MonitorExit`（可重入、异常路径也释放），`Thread.holdsLock` 可见；null 抛 NPE、基本类型锁报错。字符串/装箱值/脚本对象没有稳定身份，退化为顺序执行。`MonitorExit` 的返回码不再用 `_` 忽略：块正常结束时把「`JNI MonitorExit failed (code N)`」作为错误返回，块内已有错误时保留原错误并在括号里附注，避免监视器泄漏后其他线程永久等待而不留任何线索 |
 | 23 | `assert cond : msg` | **永远生效**（没有 `-ea` 开关），失败抛 AssertionError；别用 assert 做业务校验 |
 | 24 | `module-info.java` | 解析后被忽略；`package` 必须是第一条语句（见第 6 章） |
 | 25 | 注解 | 只有语法层，运行期不保留，反射读不到；`@interface` 声明也只是形式 |
-| 26 | 匿名内部类 | 不支持/未验证；需要回调就写 lambda，或写脚本类实现接口后交给代理 |
+| 26 | 匿名内部类 | 已实测支持三类父类型：① 接口（`new Runnable() { public void run() {...} }`、`new IntSupplier() {...}`）；② 脚本抽象类（`abstract class Shape { abstract int area(); }` 后 `new Shape() { int area() {...} }`）；③ 非 final 的 Java 类，抽象或具体都行，可带构造器实参（`new java.util.AbstractList() {...}`、`new ArrayList<String>(4) { public boolean add(String x) { return super.add("[" + x + "]"); } }`、`new Object() {...}`）。类体里可以声明字段、读写外部变量、调用外部脚本函数、用 `super.m()` 调 Java 父类的方法；实例可以传给 Java 方法（如 `Collections.max(a)`），Java 调用到的重写方法会回到脚本。未验证：构造器执行期间调用被重写的方法、宿主应用自己的类作为父类、父类的 protected / 包内方法。类名见 #28d |
 | 27 | 整数字面量 | 十进制 `int` 字面量超过 `2147483647` 报 `Parse error: integer number too large`（`long x = 2147483648;` 同样报错，与 Java 一致，要写 `2147483648L`）；`-2147483648` 合法；十六/八/二进制字面量按 32 位回绕（`0x80000000` 是 `-2147483648`） |
 | 28 | `Math.min` / `Math.max` | `int` / `long` / `float` / `double` 四个重载都在 Rust 内直接算，语义与 Java 一致：任一实参 NaN 则结果为 NaN，`-0.0` 严格小于 `+0.0` |
 | 28a | 接口 / `@interface` 的初始化块 | 一律报 `Parse error: initializer block not allowed in interface`（或 `annotation type`）；接口的 `static { }` 也非法，静态字段初始化写在字段声明里（对标 Java） |
@@ -807,7 +822,7 @@ int rc = engine.eval(src, path, root);        // 关键：path + root 都要给
 | 29 | `R` 里的 id 都是 int | 本仓库全 Compose，APK 里没有 `R$id`/`R$layout`；传统工程有，但 `R.id.xxx` 只是 int，操作 View 仍要自己拿 Activity |
 | 30 | `Class.forName` 已特判为 App 的 classloader | `ClassLoader.loadClass`、`ServiceLoader` 等没特判，拿不到 App 类时自己传 loader |
 | 31 | 反射受 ART 限制 | `Integer.value` 这类字段被裁掉，用 `intValue()`（桥会给出提示）；访问系统隐藏 API 可能被 non-SDK 拦截，脚本里 `catch` |
-| 32 | 脚本类不是真 `Class` | 不能当 Java 形参、不能传给 `startActivity` 等 API；需要交给 Java 时用「接口 + lambda/脚本对象代理」，只能代理**接口**，不能代理抽象类（`new AbstractClass(){...}` 静态期报 `an anonymous class cannot extend the Java class`，替代做法见 5.6 的宿主 adapter） |
+| 32 | 脚本类不是真 `Class` | 不能当 Java 形参、不能传给 `startActivity` 等 API；需要交给 Java 时用「接口 + lambda/脚本对象代理」，代理只能实现**接口**。要继承 Java 抽象类或具体类，用 `new SomeJavaClass(){...}`（宿主动态生成真实子类，见 5.6），或在宿主侧写 adapter 转发 |
 | 33 | 脚本对象的 `equals/hashCode/toString` 会回调脚本 | 可以放进 `HashMap`/`HashSet`；但 `ScriptHandle` 注册表每次 eval 开头清空，跨 eval 再用会报 `script object is no longer valid` |
 | 34 | 返回值转换 | Java 数组 → `Value::Array`（拷贝，`byte[]` 走整块快速路径，图片安全）；集合仍是 Obj，用 `size()`/`for` 迭代；`String` 走 CESU-8 解码，emoji 不会变 `?` |
 | 35 | `null` 实参 | 能匹配任意引用类型；重载多时可能选到非预期那个，用 `(String) null` 这种强转明确类型 |
@@ -911,11 +926,34 @@ adb logcat -d | Select-String "rbsh|EvalError|Parse error"
 - App 每次启动会重新读取并执行入口脚本，改完 `force-stop` 再启动即可；
 - 需要看界面时用 `uiautomator dump` + 截图，不要靠盲点。
 
+**按步骤断言的自检通道（仅 debug 包）。** debug 源集里有接收器 `ScriptProbe`，把一份带指令注释的用例文件推到手机后广播一次，引擎会在同一会话上逐步执行并输出通过情况：
+
+```sh
+adb push case.java /sdcard/Android/data/me.lengyu.rbsh/files/probe_case.java
+adb shell am broadcast -a me.lengyu.rbsh.SCRIPT_PROBE -p me.lengyu.rbsh \
+  --es path /sdcard/Android/data/me.lengyu.rbsh/files/probe_case.java
+adb shell cat /sdcard/Android/data/me.lengyu.rbsh/files/script_probe.txt
+```
+
+用例文件的指令（每条独占一行，只对紧随其后的那一步生效）：
+
+| 指令 | 含义 |
+|---|---|
+| `//@case <名称>` | 用例开始，名称必填；没有 `//@case` 时整个文件算一个用例 |
+| `//@step` | 分段，各段在同一会话上依次执行 |
+| `//@expect <文本>` / `//@expectNot <文本>` | 该步输出必须 / 不得包含的文本，可重复 |
+| `//@expectErr <文本>` | 该步错误输出必须包含的文本 |
+| `//@code <n>` | 该步期望的返回码，默认 0（解析或运行错误的步骤要写 `//@code 2`） |
+| `//@cr` | 该步脚本的每一行以裸 `\r` 结尾（测行号） |
+| `//@destroyAfter <ms>` | 用例开始后由另一线程延时销毁会话 |
+
+结果写在 `script_probe.txt`，末行是 `TOTAL PASS` 或 `TOTAL FAIL` 以及 `pass=` / `fail=` 计数。用例文件放在仓库之外即可，不必提交。
+
 ### 8.5 已知未验证 / 风险项
 
 | 项 | 状态 | 建议 |
 |---|---|---|
-| 匿名内部类 `new Runnable(){...}` | 未实现/未验证 | 用 lambda 或脚本类 + 代理 |
+| 匿名内部类的父类限制 | 不能继承 `final` 类（与 Java 一致）；继承其他 Java 类时运行期动态生成子类，首次使用需要几十毫秒 | 父类是接口或只需要一个方法时优先用 lambda |
 | `module-info.java` 真实文件 | 解析器会跳过并忽略 | 不要依赖模块语义 |
 | `sealed` / `permits` 的运行期约束 | 只做声明期校验 | 不要把它当安全边界 |
 | 脚本类与 Java 类型系统互转 | 脚本类不是真 `Class` | 通过接口代理交给 Java |
@@ -930,6 +968,7 @@ adb logcat -d | Select-String "rbsh|EvalError|Parse error"
 | 语法 | Java 子集 + 松散脚本 | Java 21 子集，静态类型检查更严（`typecheck` 先跑） |
 | 变量跨 eval | 保留 | 保留（同一 `BshEngine`） |
 | `print` | 不换行（默认） | **自动换行** |
+| 语句末尾分号 | 可省略 | 输入结束处的语句可省略，语句之间仍然需要（见 7.3 #20a） |
 | 对象 `==` | 引用比较 | 引用比较；但 String 是内容比较 |
 | 脚本类 | 反射生成真 Class | 解释器内部类，不是真 `Class` |
 | 沙箱 | 有（可配） | 无 |
