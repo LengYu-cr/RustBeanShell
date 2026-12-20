@@ -483,9 +483,10 @@ pub extern "system" fn Java_me_lengyu_rbsh_engine_NativeBsh_nativeSubclassCall(
             .get_string(&method)
             .map(String::from)
             .map_err(|e| e.to_string())?;
-        // token 注册项里的会话必须与传入句柄一致：句柄被复用时旧实例的残留回调
-        // 不能串到新会话的闭包上。
-        let lambda_id = java::subclass_method(token, handle, &name).ok_or_else(|| {
+        // token 注册项里的会话必须与当前会话一致：句柄被复用时旧实例的残留回调
+        // 不能串到新会话的闭包上。注册时记的是公开会话号（current_session），
+        // 不是这里的原始句柄，所以要用同一个号来查。
+        let lambda_id = java::subclass_method(token, java::current_session(), &name).ok_or_else(|| {
             format!("the anonymous class instance is no longer attached (method {name})")
         })?;
         let vals = read_args(&mut env, &args)?;

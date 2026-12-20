@@ -531,6 +531,24 @@ internal object JavaBridge {
     fun invokeRet(target: Any, name: String, args: Array<Any?>): RetHolder = ret(invoke(target, name, args))
 
     @JvmStatic
+    fun superInvokeRet(self: Any, superName: String, name: String, args: Array<Any?>): RetHolder =
+        ret(superInvoke(self, superName, name, args))
+
+    /**
+     * `super.m()`：脚本类继承 Java 类时，按父类的方法做非虚调用，不经过子类的重写。
+     * 普通反射的 `Method.invoke` 是虚调用，会再次回到脚本重写的方法上。
+     */
+    private fun superInvoke(self: Any, superName: String, name: String, args: Array<Any?>): Any? {
+        val cls = resolveClass(superName) ?: throw IllegalArgumentException("class not found: $superName")
+        val c = findMethod(cls, name, args)
+            ?: throw IllegalArgumentException(methodNotFound(superName, name, args))
+        val m = c.method
+        val handle = trustedLookup(m.declaringClass).unreflectSpecial(m, m.declaringClass).bindTo(self)
+        val real = prepareArgs(c.types, c.varargs, args)
+        return handle.invokeWithArguments(*real)
+    }
+
+    @JvmStatic
     fun callStaticRet(className: String, name: String, args: Array<Any?>): RetHolder =
         ret(callStatic(className, name, args))
 

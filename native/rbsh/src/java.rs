@@ -2655,6 +2655,34 @@ fn invoke_inner(
     from_java_kind(env, kind, ret)
 }
 
+/// `super.m()`：脚本类继承 Java 类时，经宿主对 Java 父类做非虚调用。
+pub fn super_invoke(
+    env: &mut JNIEnv,
+    obj: &JObject,
+    super_class: &str,
+    method: &str,
+    args: &[Value],
+) -> Result<Value, String> {
+    scoped(env, 16, |env| {
+        let sc = new_string(env, super_class)?;
+        let name = new_string(env, method)?;
+        let arr = args_array(env, args)?;
+        let (kind, ret) = call_bridge_ret(
+            env,
+            "superInvokeRet",
+            "(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/String;[Ljava/lang/Object;)Lme/lengyu/rbsh/engine/RetHolder;",
+            &[
+                JValue::Object(obj),
+                JValue::Object(&sc),
+                JValue::Object(&name),
+                JValue::Object(&arr),
+            ],
+            Ctx::Pair("super ", method),
+        )?;
+        from_java_kind(env, kind, ret)
+    })
+}
+
 /// `java.lang.reflect.Array` 的读写直接作用在脚本数组上。
 ///
 /// 脚本数组跨 JNI 时会被装箱成 `Object[]`，`Array.getInt/setInt` 之类

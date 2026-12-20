@@ -602,6 +602,8 @@ pub struct Session {
     /// 登记一个新的 `$anonN` 类定义；实例全部销毁后由 `prune_anon_classes` 把定义
     /// 一并删掉，避免 REPL 反复执行时这些条目只增不减。
     anon_live: HashMap<String, Vec<Weak<RefCell<ScriptInstance>>>>,
+    /// 继承 Java 类的脚本类（含匿名类）：脚本侧类名 → Java 父类全名，供 `super.m()` 使用。
+    java_super_names: HashMap<String, String>,
     /// 下一个 lambda 注册 id，跨 eval 只增不减，保证旧代理不会命中新闭包。
     next_lambda_id: i64,
     /// 脚本自身对象：顶层 `this` 指向它，多次 eval 之间保持同一实例。
@@ -1790,6 +1792,7 @@ impl Session {
             lambdas: HashMap::new(),
             pinned_lambdas: HashSet::new(),
             anon_live: HashMap::new(),
+            java_super_names: HashMap::new(),
             next_lambda_id: 0,
             script_this: Rc::new(RefCell::new(ScriptInstance {
                 class: SCRIPT_THIS.to_string(),
@@ -4036,6 +4039,16 @@ impl Session {
         def: &ClassDef,
     ) -> Result<Value, String> {
         let token = java::new_subclass_token();
+        self.java_super_names
+            .insert(script_class.clone(), full.to_string());
+        // 匿名类的方法体要登记进类表：脚本侧按名字调用它的方法（包括没有重写
+        // 父类的新增方法）时先走脚本方法，查不到才落到 Java 实例上。
+        // 命名类在声明时已经登记，这里不能覆盖（会丢静态字段）。
+        self.classes.entry(script_class.clone()).or_insert_with(|| ClassInfo {
+            def: def.clone(),
+            statics: HashMap::new(),
+            inited: false,
+        });
         let inst = Rc::new(RefCell::new(ScriptInstance {
             class: script_class,
             fields: HashMap::new(),
@@ -6837,6 +6850,21 @@ impl Session {
             if let Some((owner, m)) = self.find_method_owner(env, &sup, name, &vals) {
                 return self.exec_method(env, &owner, &this, &m, &vals);
             }
+        }
+        // 父类是 Java 类：对 Java 父类做非虚调用，不经过子类的重写。
+        let java_super = match &this {
+            Value::ScriptObj(rc) => {
+                let b = rc.borrow();
+                self.java_super_names
+                    .get(&b.class)
+                    .cloned()
+                    .map(|s| (s, b.java_handle.clone()))
+            }
+            _ => None,
+        };
+        if let Some((super_class, Some(handle))) = java_super {
+            let vals = self.eval_args(env, args)?;
+            return java::super_invoke(env, &handle, &super_class, name, &vals);
         }
         Err(format!("the superclass has no method {name}"))
     }
