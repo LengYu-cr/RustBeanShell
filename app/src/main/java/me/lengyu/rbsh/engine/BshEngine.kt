@@ -74,18 +74,27 @@ class BshEngine private constructor(initialHandle: Long) : Closeable {
         // 已经在工作线程上（脚本 → Java → 宿主桥 → 再次 eval）：直接执行。
         // 单线程池提交后等待会死锁，且栈大小本就满足要求。
         if (onWorkerThread.get() == true) return block()
-        val future = worker.submit(Callable {
+        val task = Callable {
             onWorkerThread.set(true)
             try {
                 block()
             } finally {
                 onWorkerThread.remove()
             }
-        })
-        return try {
-            future.get()
-        } catch (e: ExecutionException) {
-            throw e.cause ?: e
+        }
+        // 当前线程可能正握着闸门（脚本 lambda 被 Java 回调后又在里面调 loadJava/ui 这类
+        // 需要重新求值的宿主 API）。不先让出，worker 抢不到闸门，这里又等它，
+        // 两边互锁到主线程 ANR。让出期间本线程的调用帧由 nativeSuspend 摘走。
+        val hold = NativeBsh.releaseGate()
+        try {
+            val future = worker.submit(task)
+            return try {
+                future.get()
+            } catch (e: ExecutionException) {
+                throw e.cause ?: e
+            }
+        } finally {
+            NativeBsh.reacquireGate(hold)
         }
     }
 

@@ -1440,10 +1440,18 @@ internal object JavaBridge {
         for (i in types.indices) {
             if (!types[i].isArray) continue
             val src = real.getOrNull(i) ?: continue
-            val dst = args.getOrNull(i) as? Array<Any?> ?: continue
-            if (dst === src) continue
-            val len = minOf(java.lang.reflect.Array.getLength(src), dst.size)
-            for (j in 0 until len) dst[j] = java.lang.reflect.Array.get(src, j)
+            val dst = args.getOrNull(i) ?: continue
+            // 不转成 Array<Any?>：Java 基本类型数组（byte[] 等）也会走到这里，用反射统一读写
+            if (dst === src || !dst.javaClass.isArray) continue
+            val len = minOf(
+                java.lang.reflect.Array.getLength(src),
+                java.lang.reflect.Array.getLength(dst)
+            )
+            runCatching {
+                for (j in 0 until len) {
+                    java.lang.reflect.Array.set(dst, j, java.lang.reflect.Array.get(src, j))
+                }
+            }
         }
     }
 
