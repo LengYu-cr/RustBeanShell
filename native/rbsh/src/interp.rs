@@ -5651,6 +5651,16 @@ impl Session {
 
     // ------------------------------------------------------------ 变量
 
+    /// 回查外层脚本作用域时的下界。
+    ///
+    /// `scopes[0]` 固定是脚本顶层作用域，任何一帧都可以读写它。`global_floor`
+    /// 只在 eval 进行中有效，eval 结束后会还原成进入前的值（通常是 0）；
+    /// 直接拿它当下界，加载之后由 Java 触发的回调（钩子、监听器）就读不到
+    /// 顶层变量，报 Undefined variable。所以下界至少是 1。
+    fn outer_floor(&self, floor: usize) -> usize {
+        floor.min(self.global_floor.max(1))
+    }
+
     fn lookup_opt(&self, name: &str) -> Option<Value> {
         let floor = self
             .scope_floors
@@ -5686,7 +5696,7 @@ impl Session {
         // 否则方法里 `x = v` 会写到全局变量而字段始终是 null。
         // 只回查到脚本顶层为止（global_floor）：更内层的作用域属于调用方的
         // 函数帧，被调函数沿链读到它们就等于读到了调用方的局部变量。
-        let outer = floor.min(self.global_floor);
+        let outer = self.outer_floor(floor);
         for scope in self.scopes[..outer].iter().rev() {
             if let Some(v) = scope.borrow().get(name) {
                 return Some(v.clone());
@@ -7801,7 +7811,7 @@ impl Session {
             .copied()
             .unwrap_or(0)
             .min(self.scopes.len());
-        let outer = floor.min(self.global_floor);
+        let outer = self.outer_floor(floor);
         self.scopes[floor..]
             .iter()
             .rev()
@@ -7970,7 +7980,7 @@ impl Session {
                 }
                 // 实例字段之后才考虑外层脚本变量（Java 语义：字段遮蔽全局）。
                 // 与 lookup_opt 一致：只到脚本顶层，不写调用方函数帧里的变量。
-                for idx in (0..floor.min(self.global_floor)).rev() {
+                for idx in (0..self.outer_floor(floor)).rev() {
                     if let Some(v) = self.assign_in_scope(env, idx, name, &val)? {
                         return Ok(v);
                     }
