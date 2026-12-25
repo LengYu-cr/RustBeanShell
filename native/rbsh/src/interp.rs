@@ -18,6 +18,18 @@ use crate::parser;
 /// 这里只用于作用域表这类内部结构，不涉及安全场景。
 pub struct FastHasher(u64);
 
+/// 直接算 FNV-1a（与 [`FastHasher`] 同算法）：槽位扫描先比哈希再比名字，
+/// 热循环里每轮多次查找的线性扫描从字符串比较降为整数比较。
+#[inline]
+fn str_hash(name: &str) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &b in name.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100_0000_01b3);
+    }
+    h
+}
+
 impl Default for FastHasher {
     #[inline]
     fn default() -> Self {
@@ -51,6 +63,8 @@ type ScopeMapTy = std::hash::BuildHasherDefault<FastHasher>;
 #[derive(Clone)]
 struct Slot {
     name: Rc<str>,
+    /// 名字的 FNV-1a（[`str_hash`]）：扫描时先比哈希，命中再比名字。
+    hash: u64,
     v: Value,
     /// 显式声明过的类型（`var` 与隐式声明为 None）。
     ty: Option<Rc<TypeRef>>,
@@ -78,7 +92,10 @@ fn decl_ty(ty: &TypeRef) -> Option<Rc<TypeRef>> {
 
 impl Scope {
     fn slot(&self, name: &str) -> Option<usize> {
-        self.slots.iter().position(|s| &*s.name == name)
+        let h = str_hash(name);
+        self.slots
+            .iter()
+            .position(|s| s.hash == h && &*s.name == name)
     }
 
     fn get(&self, name: &str) -> Option<&Value> {
@@ -126,7 +143,8 @@ impl Scope {
             return;
         }
         if self.slots.len() < SLOT_CAP {
-            self.slots.push(Slot { name, v, ty });
+            let hash = str_hash(&name);
+            self.slots.push(Slot { name, hash, v, ty });
         } else {
             if let Some(ty) = ty {
                 self.tys.insert(name.clone(), ty);
@@ -546,6 +564,14 @@ enum LoopAction {
     Propagate(Flow),
 }
 
+/// 进行中循环的变量登记，见 [`Session::loop_snaps`]。
+enum LoopSnap {
+    /// classic for：循环变量在 `src` 帧里（init 声明的那份，整个循环共用一个变量）。
+    Named { name: Rc<str>, src: Rc<RefCell<ScopeMap>> },
+    /// for-each：元素变量的专用帧，每轮覆盖值；捕获时整帧复制。
+    Frame(Rc<RefCell<ScopeMap>>),
+}
+
 pub struct Session {
     host: GlobalRef,
     /// 会话在 Java 侧的唯一键（句柄表、lambda / 脚本回调标记都用它）。
@@ -557,6 +583,13 @@ pub struct Session {
     /// 打开后脚本可以调用 `__rbsh_panic()` 主动触发一次 Rust panic。
     pub(crate) probe_hooks: bool,
     scopes: Vec<Rc<RefCell<ScopeMap>>>,
+    /// 进行中的循环变量快照登记（classic for 的声明变量 / for-each 的元素变量）。
+    /// lambda / 匿名类创建时把这些变量的当前值收进一个私有帧加到捕获链最内层，
+    /// 等价于旧实现的「每轮复制一份循环变量」：闭包拿到的是当轮的值。
+    /// classic for 的循环变量本体只有一个（Java 语义，体内赋值跨轮持久），
+    /// for-each 的元素变量是专用帧每轮覆盖值。栈式登记：进入循环 push，
+    /// 所有出口（正常、break/return、异常、会话关闭）truncate 回基线。
+    loop_snaps: Vec<LoopSnap>,
     /// 顶层函数支持重载：同名函数按形参签名区分。
     funcs: HashMap<String, Rc<Vec<Rc<FuncDef>>>>,
     /// 宿主注入的顶层函数：名字 → (接收者实例, Java 方法名)。
@@ -664,7 +697,7 @@ pub struct ThreadFrames {
 
 /// double 的显示遵循 Java `Double.toString`：[1e-3, 1e7) 用小数形式，
 /// 其余用科学计数法（`1.0E20`、`1.0E-4`），小数点后至少保留一位。
-fn fmt_float(f: f64) -> String {
+pub(crate) fn fmt_float(f: f64) -> String {
     if f.is_nan() {
         return "NaN".to_string();
     }
@@ -695,7 +728,7 @@ fn fmt_float(f: f64) -> String {
 
 /// float 的显示遵循 Java `Float.toString`：按 f32 的最短表示输出，
 /// 不能先转成 f64 再打印（否则 `0.1f` 会变成 0.10000000149011612）。
-fn fmt_float32(f: f32) -> String {
+pub(crate) fn fmt_float32(f: f32) -> String {
     if f.is_nan() {
         return "NaN".to_string();
     }
@@ -1774,6 +1807,7 @@ impl Session {
             key,
             probe_hooks: false,
             scopes: vec![new_scope()],
+            loop_snaps: Vec::new(),
             funcs: HashMap::new(),
             host_funcs: HashMap::new(),
             imports: HashMap::new(),
@@ -3866,6 +3900,32 @@ impl Session {
         Ok(None)
     }
 
+    /// lambda / 匿名类方法捕获作用域链：栈上帧原样共享（bsh 语义），
+    /// 进行中循环的变量额外收进一个私有快照帧放到捕获链最内层（当轮的值）。
+    /// 嵌套循环按登记顺序写入，内层变量覆盖同名的外层变量。
+    fn capture_frames(&self) -> Vec<Rc<RefCell<ScopeMap>>> {
+        let mut captured: Vec<_> = self.scopes.iter().cloned().collect();
+        if !self.loop_snaps.is_empty() {
+            let mut snap = ScopeMap::default();
+            for b in &self.loop_snaps {
+                match b {
+                    LoopSnap::Named { name, src } => {
+                        let v = src.borrow().get(name).cloned().unwrap_or(Value::Null);
+                        snap.insert(name.clone(), v);
+                    }
+                    LoopSnap::Frame(f) => {
+                        let f = f.borrow();
+                        for (k, v) in f.entries() {
+                            snap.insert(Rc::from(k), v.clone());
+                        }
+                    }
+                }
+            }
+            captured.push(Rc::new(RefCell::new(snap)));
+        }
+        captured
+    }
+
     fn call_closure(
         &mut self,
         env: &mut JNIEnv,
@@ -4130,11 +4190,7 @@ impl Session {
                 id,
                 params: m.params.clone(),
                 body: Rc::new(self.clone_method_body(&m.body)),
-                captured: self
-                    .scopes
-                    .iter()
-                    .cloned()
-                    .collect(),
+                captured: self.capture_frames(),
                 this_obj: Some(Value::ScriptObj(inst.clone())),
                 this_class: Some(inst.borrow().class.clone()),
             });
@@ -5108,53 +5164,59 @@ impl Session {
                 other => return Ok(other),
             }
         }
-        // Java 的经典 for 每一轮都是新的变量作用域：循环体里创建的闭包捕获的是当轮的值。
-        // 初始化声明（`for (int i = 0; ...)`）的变量每轮复制一份到新作用域里，
-        // 更新表达式仍作用于外层那份，再被下一轮复制。
-        let per_iter: Vec<(String, TypeRef)> = match init {
+        // Java 的经典 for：循环变量是整个循环共用的一个变量，体内赋值跨轮持久。
+        // 闭包「捕获当轮值」的语义由 loop_snaps 登记 + 捕获时快照实现，
+        // 不再每轮复制作用域帧（旧实现的体内赋值会写进每轮副本被丢弃，违反 Java 语义）。
+        let per_iter: Vec<String> = match init {
             Some(s) => match &**s {
-                Stmt::Decl(items) => items
-                    .iter()
-                    .map(|i| (i.name.to_string(), i.ty.clone()))
-                    .collect(),
+                Stmt::Decl(items) => items.iter().map(|i| i.name.clone()).collect(),
                 _ => Vec::new(),
             },
             None => Vec::new(),
         };
-        loop {
+        let snap_base = self.loop_snaps.len();
+        if !per_iter.is_empty() {
+            // Stmt::For 进入时已为本语句压了一个帧，init 的声明都落在里面。
+            if let Some(frame) = self.scopes.last().cloned() {
+                for name in &per_iter {
+                    self.loop_snaps.push(LoopSnap::Named {
+                        name: Rc::from(name.as_str()),
+                        src: frame.clone(),
+                    });
+                }
+            }
+        }
+        let res: Rt = 'for_loop: loop {
             if self.is_closed() {
-                return Err("interpreter session closed".to_string());
+                break Err("interpreter session closed".to_string());
             }
             if let Some(c) = cond {
-                if !self.eval(env, c)?.truthy() {
-                    break;
+                let cv = match self.eval(env, c) {
+                    Ok(v) => v,
+                    Err(e) => break 'for_loop Err(e),
+                };
+                if !cv.truthy() {
+                    break Ok(Flow::Normal);
                 }
             }
-            let flow = {
-                if !per_iter.is_empty() {
-                    self.scopes.push(new_scope());
-                    for (name, ty) in &per_iter {
-                        let v = self.lookup_opt(name).unwrap_or(Value::Null);
-                        self.declare_last_typed(env, name, ty, v)?;
-                    }
-                }
-                let r = self.exec_stmt(env, body);
-                if !per_iter.is_empty() {
-                    self.pop_scope(env);
-                }
-                r?
+            let flow = match self.exec_stmt(env, body) {
+                Ok(f) => f,
+                Err(e) => break 'for_loop Err(e),
             };
             match classify(flow, label) {
                 LoopAction::Next => {}
-                LoopAction::Break => return Ok(Flow::Normal),
-                LoopAction::Return(v) => return Ok(Flow::Return(v)),
-                LoopAction::Propagate(f) => return Ok(f),
+                LoopAction::Break => break Ok(Flow::Normal),
+                LoopAction::Return(v) => break Ok(Flow::Return(v)),
+                LoopAction::Propagate(f) => break Ok(f),
             }
             for u in update {
-                self.eval(env, u)?;
+                if let Err(e) = self.eval(env, u) {
+                    break 'for_loop Err(e);
+                }
             }
-        }
-        Ok(Flow::Normal)
+        };
+        self.loop_snaps.truncate(snap_base);
+        res
     }
 
     fn exec_for_each(
@@ -5205,24 +5267,34 @@ impl Session {
         body: &Stmt,
         label: Option<&str>,
     ) -> Rt {
-        for item in items {
-            self.scopes.push(new_scope());
-            match ty {
-                Some(t) => {
-                    self.declare_last_typed(env, name, t, item)?;
+        // 元素变量是每轮一份的语义（Java 的 for-each 变量每轮独立），但整个循环
+        // 复用同一个专用帧，每轮只覆盖值：省掉每轮 new_scope 分配和 pop_scope 的
+        // 代理扫描。闭包捕获当轮元素值由 loop_snaps 登记 + 捕获时整帧快照实现。
+        let frame = new_scope();
+        self.scopes.push(frame.clone());
+        let snap_base = self.loop_snaps.len();
+        self.loop_snaps.push(LoopSnap::Frame(frame.clone()));
+        let res: Rt = (|| {
+            for item in items {
+                match ty {
+                    Some(t) => {
+                        self.declare_last_typed(env, name, t, item)?;
+                    }
+                    None => self.declare_last(name, item),
                 }
-                None => self.declare_last(name, item),
+                let flow = self.exec_stmt(env, body)?;
+                match classify(flow, label) {
+                    LoopAction::Next => {}
+                    LoopAction::Break => return Ok(Flow::Normal),
+                    LoopAction::Return(v) => return Ok(Flow::Return(v)),
+                    LoopAction::Propagate(f) => return Ok(f),
+                }
             }
-            let r = self.exec_stmt(env, body);
-            self.pop_scope(env);
-            match classify(r?, label) {
-                LoopAction::Next => {}
-                LoopAction::Break => return Ok(Flow::Normal),
-                LoopAction::Return(v) => return Ok(Flow::Return(v)),
-                LoopAction::Propagate(f) => return Ok(f),
-            }
-        }
-        Ok(Flow::Normal)
+            Ok(Flow::Normal)
+        })();
+        self.loop_snaps.truncate(snap_base);
+        self.pop_scope(env);
+        res
     }
 
     /// 按 Java `Iterator` 逐个取元素执行 for-each 循环体（`handle` 是迭代器的全局引用）。
@@ -5235,31 +5307,43 @@ impl Session {
         body: &Stmt,
         label: Option<&str>,
     ) -> Rt {
-        loop {
+        // 与 run_for_each_items 相同的复用帧方案，见那里的说明。
+        let frame = new_scope();
+        self.scopes.push(frame.clone());
+        let snap_base = self.loop_snaps.len();
+        self.loop_snaps.push(LoopSnap::Frame(frame.clone()));
+        let res: Rt = 'fe_loop: loop {
             // 宿主在阻塞调用期间销毁了会话：停止迭代。
             if self.is_closed() {
-                return Err("interpreter session closed".to_string());
+                break Err("interpreter session closed".to_string());
             }
-            let item = match java::iter_next(env, &handle)? {
-                Some(v) => v,
-                None => return Ok(Flow::Normal),
+            let item = match java::iter_next(env, &handle) {
+                Ok(Some(v)) => v,
+                Ok(None) => break Ok(Flow::Normal),
+                Err(e) => break 'fe_loop Err(e),
             };
-            self.scopes.push(new_scope());
             match ty {
                 Some(t) => {
-                    self.declare_last_typed(env, name, t, item)?;
+                    if let Err(e) = self.declare_last_typed(env, name, t, item) {
+                        break 'fe_loop Err(e);
+                    }
                 }
                 None => self.declare_last(name, item),
             }
-            let r = self.exec_stmt(env, body);
-            self.pop_scope(env);
-            match classify(r?, label) {
+            let flow = match self.exec_stmt(env, body) {
+                Ok(f) => f,
+                Err(e) => break 'fe_loop Err(e),
+            };
+            match classify(flow, label) {
                 LoopAction::Next => {}
-                LoopAction::Break => return Ok(Flow::Normal),
-                LoopAction::Propagate(f) => return Ok(f),
-                LoopAction::Return(v) => return Ok(Flow::Return(v)),
+                LoopAction::Break => break Ok(Flow::Normal),
+                LoopAction::Propagate(f) => break Ok(f),
+                LoopAction::Return(v) => break Ok(Flow::Return(v)),
             }
-        }
+        };
+        self.loop_snaps.truncate(snap_base);
+        self.pop_scope(env);
+        res
     }
 
     /// 遍历脚本对象：要求脚本类实现 Iterable（iterator/hasNext/next）。
@@ -5843,6 +5927,29 @@ impl Session {
                 Ok(Value::Array(ArrayVal::new(vals)))
             }
             Expr::Assign(target, value) => {
+                // `x = x + e` 融合快路径：读改写一次完成（与 OpAssign 同一套机制）。
+                // Java 求值顺序不变：先读左值 x，再求右值 e，最后写入。
+                // cur 不是 Int/Long 或目标不在栈上帧时落回通用路径。
+                if let Expr::Var(name) = &**target {
+                    if let Expr::Binary(op, lhs, rhs) = &**value {
+                        if let Expr::Var(lname) = &**lhs {
+                            if lname == name {
+                                if let Some((frame, cur, ty)) = self.var_slot_value(name) {
+                                    if matches!(cur, Value::Int(_) | Value::Long(_)) {
+                                        let rv = self.eval(env, rhs)?;
+                                        let v = self.binary(env, *op, &cur, &rv)?;
+                                        let v = match &ty {
+                                            Some(t) => narrow_numeric(t, v),
+                                            None => v,
+                                        };
+                                        frame.borrow_mut().set(name, v.clone());
+                                        return Ok(v);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 // Java 求值顺序：左值的 base/下标/receiver 先完整求值，再求右值。
                 // `a[i++] = i` 必须先取下标（i 的旧值）再求右边。
                 let parts = self.pre_eval_lvalue(env, target)?;
@@ -5850,6 +5957,26 @@ impl Session {
                 self.assign_with(env, target, v, parts)
             }
             Expr::OpAssign(op, target, value) => {
+                // Var 目标的整数读改写快路径：一次帧查找拿到当前值与声明类型，
+                // 省掉 read_lvalue 的完整求值与 var_declared_type 的第二次独立查找。
+                // 算术复用 binary（语义不变）；声明类型收口复用 narrow_numeric，
+                // 与通用路径先 narrow 再 coerce 的结果一致（Int/Long 场景 coerce
+                // 是恒等，直接写槽位）。当前值不是 Int/Long 时落回通用路径，
+                // 右值不在快路径里求值，无重复求值风险。
+                if let Expr::Var(name) = &**target {
+                    if let Some((frame, cur, ty)) = self.var_slot_value(name) {
+                        if matches!(cur, Value::Int(_) | Value::Long(_)) {
+                            let rhs = self.eval(env, value)?;
+                            let v = self.binary(env, *op, &cur, &rhs)?;
+                            let v = match &ty {
+                                Some(t) => narrow_numeric(t, v),
+                                None => v,
+                            };
+                            frame.borrow_mut().set(name, v.clone());
+                            return Ok(v);
+                        }
+                    }
+                }
                 // `a[idx()] += v`：base 与下标只求值一次，读改写共用；
                 // rhs 在读之后求值，与 Java 的复合赋值顺序一致。
                 let parts = self.pre_eval_lvalue(env, target)?;
@@ -6031,11 +6158,7 @@ impl Session {
                                 id,
                                 params: m.params.clone(),
                                 body: Rc::new(self.clone_method_body(&m.body)),
-                                captured: self
-                    .scopes
-                    .iter()
-                    .cloned()
-                    .collect(),
+                                captured: self.capture_frames(),
                                 this_obj: Some(Value::ScriptObj(inst.clone())),
                                 this_class: self.class_stack.last().cloned(),
                             });
@@ -6131,6 +6254,27 @@ impl Session {
                 delta,
                 prefix,
             } => {
+                // Var 目标的整数自增快路径：一次帧查找完成读值（省掉 read_lvalue
+                // 的完整求值），直接写槽位。Int/Long 场景收口是恒等（byte/short
+                // 声明的槽位存的是收口后的 Byte/Short，不会进入本路径），与通用
+                // 路径 assign_with 的 coerce 结果一致。
+                // Byte/Short/Char/Bool 与下标 / 成员目标走通用路径。
+                if let Expr::Var(name) = &**target {
+                    if let Some((frame, cur, _ty)) = self.var_slot_value(name) {
+                        let new = match &cur {
+                            Value::Int(i) => {
+                                Some(Value::Int(((*i as i32).wrapping_add(*delta as i32)) as i64))
+                            }
+                            Value::Long(i) => Some(Value::Long(i.wrapping_add(*delta))),
+                            _ => None,
+                        };
+                        if let Some(new) = new {
+                            frame.borrow_mut().set(name, new.clone());
+                            // 赋值结果按声明类型收口后再作为表达式值（`k++` 返回旧值，`++k` 返回收口后的新值）。
+                            return Ok(if *prefix { new } else { cur });
+                        }
+                    }
+                }
                 // 下标与成员对象只求值一次（`a[i++]++` 与 Java 一致：写到 a[0]，i 变 1）。
                 let parts = self.pre_eval_lvalue(env, target)?;
                 let old = self.read_lvalue(env, target, &parts)?;
@@ -6190,11 +6334,7 @@ impl Session {
                     id,
                     params: params.clone(),
                     body: body.clone(),
-                    captured: self
-                    .scopes
-                    .iter()
-                    .cloned()
-                    .collect(),
+                    captured: self.capture_frames(),
                     this_obj: self.this_stack.last().cloned(),
                     this_class: self.class_stack.last().cloned(),
                 });
@@ -7804,6 +7944,36 @@ impl Session {
     }
 
     /// 变量的声明类型（按赋值时的同一套查找顺序）。
+    /// 在栈上帧里找 Var 目标：返回（帧 Rc, 当前值, 声明类型）。
+    /// 只查 `scopes[floor..]`，查找顺序与赋值路径一致（内层优先）；
+    /// 找不到（实例字段、外层脚本变量、未声明）返回 None，调用方走通用路径。
+    /// 声明类型供 OpAssign 的隐式窄化使用（与通用路径的 `var_declared_type` 同源）。
+    fn var_slot_value(
+        &self,
+        name: &str,
+    ) -> Option<(Rc<RefCell<ScopeMap>>, Value, Option<TypeRef>)> {
+        let floor = self
+            .scope_floors
+            .last()
+            .copied()
+            .unwrap_or(0)
+            .min(self.scopes.len());
+        for idx in (floor..self.scopes.len()).rev() {
+            let frame = self.scopes[idx].clone();
+            let hit = {
+                let b = frame.borrow();
+                b.get(name).cloned().map(|v| {
+                    let ty = b.declared_type(name).cloned();
+                    (v, ty)
+                })
+            };
+            if let Some((v, ty)) = hit {
+                return Some((frame, v, ty));
+            }
+        }
+        None
+    }
+
     fn var_declared_type(&self, name: &str) -> Option<TypeRef> {
         let floor = self
             .scope_floors

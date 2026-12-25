@@ -19,7 +19,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use crate::interp::{infer_elem, ArrayVal, Value};
+use crate::interp::{encode_units, fmt_float, fmt_float32, infer_elem, ArrayVal, Value};
 
 /// 解释器 `Value::Obj` 持有的 Java 对象引用。
 ///
@@ -46,6 +46,10 @@ struct ObjInner {
     hook: RefCell<Option<ProxyHook>>,
     /// 句柄槽位已弱化：对象由 Kotlin 侧 `WeakReference` 持有，读取要经 `handleGet`。
     weak: Cell<bool>,
+    /// [`fast_instance`] 的类判定缓存：bit0=Sb bit1=Map bit2=List bit3=String，
+    /// bit4=已判定。对象的 Java 类不会变，判定一次终身有效；
+    /// 每次调用省掉 1~4 次 JNI `IsInstanceOf` 跨桥。
+    fast_cls: Cell<u8>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -93,6 +97,7 @@ impl From<GlobalRef> for ObjRef {
                 global: RefCell::new(Some(global)),
                 hook: RefCell::new(None),
                 weak: Cell::new(false),
+                fast_cls: Cell::new(0),
             }),
         }
     }
@@ -356,6 +361,30 @@ fn handle_load<'local>(env: &mut JNIEnv<'local>, session: i64, slot: i32) -> JOb
 }
 
 impl ObjRef {
+    /// [`fast_instance`] 的类判定：首次跨 JNI 查一次（对象的 Java 类不会变，
+    /// 判定终身有效），之后读缓存。返回位含义见 [`ObjInner::fast_cls`]。
+    pub(crate) fn fast_flags(&self, env: &mut JNIEnv, obj: &JObject, f: &FastIds) -> u8 {
+        let c = self.inner.fast_cls.get();
+        if c & 0x10 != 0 {
+            return c & 0x0F;
+        }
+        let mut r = 0u8;
+        if env.is_instance_of(obj, &f.sb).unwrap_or(false) {
+            r |= 1;
+        }
+        if env.is_instance_of(obj, &f.map).unwrap_or(false) {
+            r |= 2;
+        }
+        if env.is_instance_of(obj, &f.list).unwrap_or(false) {
+            r |= 4;
+        }
+        if env.is_instance_of(obj, &f.string).unwrap_or(false) {
+            r |= 8;
+        }
+        self.inner.fast_cls.set(r | 0x10);
+        r
+    }
+
     /// 把局部引用登记进当前会话的句柄表。
     pub fn from_local(env: &mut JNIEnv, obj: &JObject) -> Result<ObjRef, String> {
         let session = current_session();
@@ -366,6 +395,7 @@ impl ObjRef {
                 global: RefCell::new(None),
                 hook: RefCell::new(None),
                 weak: Cell::new(false),
+                fast_cls: Cell::new(0),
             }),
         })
     }
@@ -1074,6 +1104,8 @@ struct FastIds {
     sb_ctor: JMethodID,
     sb_ctor_str: JMethodID,
     sb_to_string: JMethodID,
+    /// `AbstractStringBuilder.length()`：`GetMethodID` 可命中继承的公开方法。
+    sb_length: JMethodID,
     /// `java.util.List` 接口，兼作 `IsInstanceOf` 判定。
     list: GlobalRef,
     list_size: JMethodID,
@@ -1082,11 +1114,20 @@ struct FastIds {
     list_add: JMethodID,
     /// `java.lang.String`（final，按类判定即可）。
     string: GlobalRef,
+    string_length: JMethodID,
+    string_char_at: JMethodID,
+    /// `java.util.Map` 接口，兼作 `IsInstanceOf` 判定。
+    map: GlobalRef,
+    map_put: JMethodID,
+    map_get: JMethodID,
+    map_size: JMethodID,
 }
 
 const SIG_SB_APPEND: &str = "Ljava/lang/StringBuilder;";
 const SIG_LIST_GET: &str = "(I)Ljava/lang/Object;";
 const SIG_LIST_ADD: &str = "(Ljava/lang/Object;)Z";
+const SIG_MAP_PUT: &str = "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;";
+const SIG_MAP_GET: &str = "(Ljava/lang/Object;)Ljava/lang/Object;";
 
 fn fast_ids(env: &mut JNIEnv) -> Option<&'static FastIds> {
     let c = cache(env)?;
@@ -1119,6 +1160,7 @@ fn build_fast_ids(env: &mut JNIEnv) -> Option<FastIds> {
     let sb = find(env, "java/lang/StringBuilder")?;
     let list = find(env, "java/util/List")?;
     let string = find(env, "java/lang/String")?;
+    let map = find(env, "java/util/Map")?;
     let ids = FastIds {
         sb_append_str: method(env, &sb, "append", &format!("(Ljava/lang/String;){SIG_SB_APPEND}"))?,
         sb_append_int: method(env, &sb, "append", &format!("(I){SIG_SB_APPEND}"))?,
@@ -1131,6 +1173,7 @@ fn build_fast_ids(env: &mut JNIEnv) -> Option<FastIds> {
         sb_ctor: method(env, &sb, "<init>", "()V")?,
         sb_ctor_str: method(env, &sb, "<init>", "(Ljava/lang/String;)V")?,
         sb_to_string: method(env, &sb, "toString", SIG_TO_STRING)?,
+        sb_length: method(env, &sb, "length", "()I")?,
         list_size: method(env, &list, "size", "()I")?,
         list_is_empty: method(env, &list, "isEmpty", "()Z")?,
         list_get: method(env, &list, "get", SIG_LIST_GET)?,
@@ -1138,6 +1181,12 @@ fn build_fast_ids(env: &mut JNIEnv) -> Option<FastIds> {
         sb: env.new_global_ref(&sb).ok()?,
         list: env.new_global_ref(&list).ok()?,
         string: env.new_global_ref(&string).ok()?,
+        string_length: method(env, &string, "length", "()I")?,
+        string_char_at: method(env, &string, "charAt", "(I)C")?,
+        map: env.new_global_ref(&map).ok()?,
+        map_put: method(env, &map, "put", SIG_MAP_PUT)?,
+        map_get: method(env, &map, "get", SIG_MAP_GET)?,
+        map_size: method(env, &map, "size", "()I")?,
     };
     let _ = env.exception_clear();
     Some(ids)
@@ -2461,13 +2510,18 @@ fn fast_instance(
     let Value::Obj(g) = target else {
         return None;
     };
-    if !matches!(method, "append" | "toString" | "size" | "isEmpty" | "get" | "add") {
+    if !matches!(
+        method,
+        "append" | "toString" | "size" | "isEmpty" | "get" | "add" | "length" | "charAt" | "put"
+    ) {
         return None;
     }
     let f = fast_ids(env)?;
     let obj = g.load(env);
     let ctx = Ctx::Pair("invoke ", method);
-    if env.is_instance_of(&obj, &f.sb).unwrap_or(false) {
+    // 类判定走 ObjRef 缓存：判定过就不再跨 JNI 做 IsInstanceOf。
+    let flags = g.fast_flags(env, &obj, f);
+    if flags & 1 != 0 {
         match (method, args) {
             ("append", [v]) => {
                 // 按实参类型选重载；脚本数组可能是 `char[]`（Kotlin 侧会匹配 `append(char[])`），
@@ -2509,10 +2563,64 @@ fn fast_instance(
                 let r = call0(env, &obj, f.sb_to_string, ReturnType::Object);
                 return Some(fast_result(env, ctx, r).and_then(|ret| fast_string(env, ret)));
             }
+            ("length", []) => {
+                let r = call0(env, &obj, f.sb_length, INT);
+                return Some(fast_result(env, ctx, r).map(|v| match v {
+                    JValueOwned::Int(i) => Value::Int(i as i64),
+                    _ => Value::Int(0),
+                }));
+            }
             _ => return None,
         }
     }
-    if env.is_instance_of(&obj, &f.list).unwrap_or(false) {
+    if flags & 2 != 0 {
+        match (method, args) {
+            // Map 的键值允许 null，但 to_java(Null) 的装箱交给反射路径更稳妥；
+            // 非 null 时与反射路径语义一致（put/get 都是单一非重载签名）。
+            ("put", [k, v]) if !matches!(k, Value::Null) && !matches!(v, Value::Null) => {
+                let kk = match to_java(env, k) {
+                    Ok(a) => a,
+                    Err(e) => return Some(Err(e)),
+                };
+                let vv = match to_java(env, v) {
+                    Ok(a) => a,
+                    Err(e) => return Some(Err(e)),
+                };
+                let r = call2(
+                    env,
+                    &obj,
+                    f.map_put,
+                    ReturnType::Object,
+                    JValue::Object(&kk),
+                    JValue::Object(&vv),
+                );
+                return Some(fast_result(env, ctx, r).and_then(|ret| fast_object(env, ret)));
+            }
+            ("get", [k]) if !matches!(k, Value::Null) => {
+                let kk = match to_java(env, k) {
+                    Ok(a) => a,
+                    Err(e) => return Some(Err(e)),
+                };
+                let r = call1(
+                    env,
+                    &obj,
+                    f.map_get,
+                    ReturnType::Object,
+                    JValue::Object(&kk),
+                );
+                return Some(fast_result(env, ctx, r).and_then(|ret| fast_object(env, ret)));
+            }
+            ("size", []) => {
+                let r = call0(env, &obj, f.map_size, INT);
+                return Some(fast_result(env, ctx, r).map(|v| match v {
+                    JValueOwned::Int(i) => Value::Int(i as i64),
+                    _ => Value::Int(0),
+                }));
+            }
+            _ => return None,
+        }
+    }
+    if flags & 4 != 0 {
         match (method, args) {
             ("size", []) => {
                 let r = call0(env, &obj, f.list_size, INT);
@@ -2546,6 +2654,34 @@ fn fast_instance(
             _ => return None,
         }
     }
+    if flags & 8 != 0 {
+        match (method, args) {
+            ("length", []) => {
+                let r = call0(env, &obj, f.string_length, INT);
+                return Some(fast_result(env, ctx, r).map(|v| match v {
+                    JValueOwned::Int(i) => Value::Int(i as i64),
+                    _ => Value::Int(0),
+                }));
+            }
+            // 越界不在这里预检：让 JVM 抛原本的 StringIndexOutOfBoundsException，
+            // fast_result 会把它转成与反射路径一致的错误。
+            ("charAt", [Value::Int(i)]) if *i >= i32::MIN as i64 && *i <= i32::MAX as i64 => {
+                let r = call1(
+                    env,
+                    &obj,
+                    f.string_char_at,
+                    ReturnType::Primitive(Primitive::Char),
+                    JValue::Int(*i as i32),
+                );
+                return Some(fast_result(env, ctx, r).map(|v| match v {
+                    // Value::Char 存 u16（代理项原样保留），JValueOwned::Char 就是 u16。
+                    JValueOwned::Char(c) => Value::Char(c),
+                    _ => Value::Char(0),
+                }));
+            }
+            _ => return None,
+        }
+    }
     None
 }
 
@@ -2558,6 +2694,19 @@ fn call1<'local>(
     arg: JValue,
 ) -> jni::errors::Result<JValueOwned<'local>> {
     let raw = [arg.as_jni()];
+    unsafe { env.call_method_unchecked(obj, id, ret, &raw) }
+}
+
+/// 快路径的双实参调用（`Map.put`）。
+fn call2<'local>(
+    env: &mut JNIEnv<'local>,
+    obj: &JObject,
+    id: JMethodID,
+    ret: ReturnType,
+    a1: JValue,
+    a2: JValue,
+) -> jni::errors::Result<JValueOwned<'local>> {
+    let raw = [a1.as_jni(), a2.as_jni()];
     unsafe { env.call_method_unchecked(obj, id, ret, &raw) }
 }
 
@@ -2942,6 +3091,7 @@ pub fn builtin_class_path(name: &str) -> Option<&'static str> {
         "StrictMath" => Some("java.lang.StrictMath"),
         "Integer" => Some("java.lang.Integer"),
         "Long" => Some("java.lang.Long"),
+        "String" => Some("java.lang.String"),
         _ => None,
     }
 }
@@ -2954,6 +3104,7 @@ pub fn is_pure_static(class: &str, method: &str) -> bool {
     match (simple_name(class), method) {
         ("System", "currentTimeMillis" | "nanoTime" | "arraycopy") => true,
         ("Math" | "StrictMath", "abs" | "min" | "max" | "sqrt" | "floor" | "ceil") => true,
+        ("String", "valueOf") => true,
         (
             "Integer",
             "rotateLeft" | "rotateRight" | "parseInt" | "toHexString" | "toOctalString"
@@ -2977,6 +3128,35 @@ pub fn is_pure_static(class: &str, method: &str) -> bool {
 pub(crate) fn builtin_static(class: &str, method: &str, args: &[Value]) -> Option<Value> {
     let simple = simple_name(class);
     match (simple, method) {
+        // ---- String.valueOf：按实参类型对应 Java 的重载（byte/short 拓宽到 int）。
+        // float/double 的字符串形式分别走 Float.toString / Double.toString 的实现；
+        // char 单独走 encode_units（代理项原样保留）。char[] 数组全为 char 时也在
+        // Rust 内完成；其余对象 / 数组 / 脚本类实例要跨桥做 toString，返回 None
+        // 交给反射路径保证行为不变。
+        ("String", "valueOf") => match args.first()? {
+            Value::Str(s) => Some(Value::Str(s.clone())),
+            Value::Null => Some(Value::Str("null".into())),
+            Value::Int(i) | Value::Byte(i) | Value::Short(i) => {
+                Some(Value::Str((*i as i32).to_string().into()))
+            }
+            Value::Long(i) => Some(Value::Str(i.to_string().into())),
+            Value::Char(c) => Some(Value::Str(encode_units(&[*c]).into())),
+            Value::Bool(b) => Some(Value::Str(if *b { "true" } else { "false" }.into())),
+            Value::Float(d) => Some(Value::Str(fmt_float(*d).into())),
+            Value::Float32(f) => Some(Value::Str(fmt_float32(*f).into())),
+            Value::Array(items) => {
+                let all_char: Option<Vec<u16>> = items
+                    .borrow()
+                    .iter()
+                    .map(|v| match v {
+                        Value::Char(c) => Some(*c),
+                        _ => None,
+                    })
+                    .collect();
+                all_char.map(|units| Value::Str(encode_units(&units).into()))
+            }
+            _ => None,
+        },
         // ---- System：时间与数组拷贝全部在 Rust 内完成，循环里可以做到零跨桥
         ("System", "currentTimeMillis") if args.is_empty() => Some(Value::Long(now_millis())),
         ("System", "nanoTime") if args.is_empty() => Some(Value::Long(now_nanos())),

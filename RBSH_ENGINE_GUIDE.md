@@ -245,6 +245,32 @@ Object r = engine.callFunction("add", 1, 2);   // 直接调脚本顶层函数
 - 反射：`Class.forName(...).getMethods()`
 - 流与 lambda：`stream().mapToInt().sum()`、`Collectors.joining`、`Comparator.comparing`、`List.of / Map.of / Set.of`、`Optional.map`、`forEach`
 
+### 2.7 for 循环快路径与 lambda 捕获语义（2026-12-25）
+
+实现（`interp.rs`）：
+
+- classic for 不再每轮复制作用域帧：循环变量是整个循环共用的一个变量（Java 语义），循环体对它的赋值**跨轮持久**；
+- for-each 整个循环复用一个元素变量帧，每轮只覆盖值；
+- 闭包（lambda / 匿名类 / 脚本类实例方法）创建时把**进行中循环的变量当前值**收进一个私有快照帧加到捕获链最内层：lambda 拿到的是**创建那一刻**的值，跨轮修改对它不可见。
+
+语义约定（与 Java 对照）：
+
+| 代码 | 行为 | Java 对照 |
+|---|---|---|
+| `for (int k = 0; k < 10; k = k + 2) { k = k + 5; }` | 体内赋值持久，循环 2 轮结束 | 一致（旧实现体内赋值写进每轮副本被丢弃，循环 5 轮） |
+| `for (int i...) { rs.add(() -> i); }` | lambda 捕获创建那一刻的 `i` | Java 禁止捕获被修改的变量；这里取「写 lambda 时看到的值」的直觉 |
+| 循环体内 `b--` 之后同一轮再创建 lambda | 捕获的是 `b--` 之后的值 | —（快照在创建时点取值） |
+
+真机实测（V2166BA）：for 循环赋值体 100 万次 1202ms → 670ms；数组读写 200 万次 1728ms → 1168ms。回归 48 条用例全部通过（n11 最后一条预期按新语义更新：`ab=0,10 / ab=1,9`）。
+
+**追加（同日）**：`String.valueOf` 下沉进 `builtin_static`（此前文档 2.1 写它已下沉，实际没有，本轮补上）。按实参类型对应 Java 重载（byte/short 拓宽 int、float/double 走 `Float.toString`/`Double.toString` 实现、char 代理项原样保留、全 char 的 `char[]` 数组也在 Rust 内完成）；对象 / 脚本类实例 / 混合数组返回 None 交给反射路径。真机：纯 `valueOf` 调用 10 万次 118ms（旧反射路径约 18µs/次）；`String.valueOf` + `length` 组合 10 万次 183ms → 19ms。回归 49 条全部通过。
+
+**追加（同日）**：`fast_instance` 新增三条直调 JNI 快路径：`StringBuilder.length()`、Java String 对象的 `length()` / `charAt(int)`（脚本内的 `Value::Str` 本来就走 Rust 原生实现，这条只影响 `new String(...)`、从 Java 容器取出等以 `Value::Obj` 形态持有的字符串）。charAt 越界不在 Rust 预检，让 JVM 抛原本的 `StringIndexOutOfBoundsException`（实测错误文案一致）。真机：`sb.length()` 10 万次 200ms、String 对象 `charAt` 10 万次 127ms（旧桥路径约 18µs/次）。回归 50 条全部通过。
+
+**追加（同日）**：整数读改写融合（`interp.rs`）。真机分解显示瓶颈不在变量查找（槽位扫描已哈希化，无可测收益），而在 OpAssign / IncDec / `x = x + e` 各自独立走「读查找 + 算 + 写查找」的路径。新增 `var_slot_value`（一次帧查找拿当前值与声明类型）+ 三条融合快路径：`x op= e`（binary 复用 + `narrow_numeric` 收口 + 直写槽位，与通用路径先 narrow 再 coerce 的结果一致）、`x++`/`x--`（Int/Long 直写，Byte/Short/Char/Bool 走通用路径）、`x = x + e`（同款，Java 求值顺序不变）。中间版本验证过两个教训：写入统一走 assign_with 比直写慢约 100ns（收口对 Int/Long 是恒等，直写安全）；辅助方法里多做声明类型读取反而拖慢 IncDec。真机（百万轮）：`j++` 488→380ms、`j += 1` 637→433ms、`j = j + 1` 460→400ms、for 空循环 415→330ms、for 赋值体 1202→544ms。回归 52 条（含 `++` 返回值、溢出回绕、`+= 0.5` 窄化、`z = z * (z = 3)` 求值顺序、byte/short/char 路径）全部通过。
+
+**追加（同日）**：Java 容器组合调用优化（`java.rs`）。真机分解显示 Map 无快路径（11~13µs/次）、List 每次调用还要做 JNI `IsInstanceOf` 类判定。两项改动：① `FastIds` 新增 `java/util/Map` 与 `put`/`get`/`size` 方法 ID，Map 分支进 `fast_instance`（null 键 / null 值落回反射路径）；② `ObjInner` 增加 `fast_cls` 位缓存（对象的 Java 类不变，判定一次终身有效），`fast_instance` 不再每次跨 JNI 做 `IsInstanceOf`。真机（10 万次）：`HashMap.put` 1130→245ms、`HashMap.get` 1316→406ms、`sb.append` 166→156ms、`list.add+get` 557→496ms。回归 55 条（含 Map 装箱键值、null 键值、覆盖返回旧值、数组作为值）全部通过。
+
 ---
 
 ## 3. 引擎缺陷（用之前必须知道）
